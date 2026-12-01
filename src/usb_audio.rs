@@ -68,6 +68,9 @@ pub fn is_virtual(name: &str) -> bool {
         || name.contains("Patchbay Recording ")
 }
 pub fn has_endpoint(devices: &[String], bus: usize) -> bool {
+    find_endpoint(devices, bus).is_some()
+}
+pub fn find_endpoint(devices: &[String], bus: usize) -> Option<&str> {
     let product = name(bus);
     let matches = |s: &str, expected: &str| {
         s.match_indices(expected).any(|(at, _)| {
@@ -77,18 +80,18 @@ pub fn has_endpoint(devices: &[String], bus: usize) -> bool {
                 .is_some_and(|c| c.is_ascii_digit())
         })
     };
-    devices.iter().any(|s| {
-        [
-            product.clone(),
-            format!("Soon Link Pro Playback {}", bus + 1),
-            format!("Soon Link Pro Recording {}", bus + 1),
-            format!("Patchbay Virtual {}", bus + 1),
-            format!("Patchbay Playback {}", bus + 1),
-            format!("Patchbay Recording {}", bus + 1),
-        ]
+    let identities = [
+        product.clone(),
+        format!("Soon Link Pro Playback {}", bus + 1),
+        format!("Soon Link Pro Recording {}", bus + 1),
+        format!("Patchbay Virtual {}", bus + 1),
+        format!("Patchbay Playback {}", bus + 1),
+        format!("Patchbay Recording {}", bus + 1),
+    ];
+    devices
         .iter()
-        .any(|expected| matches(s, expected))
-    })
+        .find(|s| identities.iter().any(|expected| matches(s, expected)))
+        .map(String::as_str)
 }
 pub fn driver_status() -> String {
     if usbip_exe::find().is_some_and(|p| p.is_file()) {

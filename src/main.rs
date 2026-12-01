@@ -7,6 +7,7 @@ mod driver_tools;
 mod engine_control;
 mod mcp;
 mod process_capture;
+mod route_check;
 mod runtime;
 mod ui_shell;
 mod usb_audio;
@@ -77,6 +78,75 @@ struct CardRename {
     draft: String,
     focus: bool,
 }
+#[derive(Clone, PartialEq, Eq)]
+struct RoutePair {
+    input: String,
+    output: String,
+}
+impl RoutePair {
+    fn new(graph: &Graph, input: usize, output: usize) -> Self {
+        Self {
+            input: graph.inputs[input].key.clone(),
+            output: graph.outputs[output].key.clone(),
+        }
+    }
+    fn indices(&self, graph: &Graph) -> Option<(usize, usize)> {
+        Some((
+            graph
+                .inputs
+                .iter()
+                .position(|node| node.key == self.input)?,
+            graph
+                .outputs
+                .iter()
+                .position(|node| node.key == self.output)?,
+        ))
+    }
+}
+struct MatrixClick {
+    pair: RoutePair,
+    was_on: bool,
+    scene: usize,
+    revision: u64,
+    deadline: f64,
+}
+impl MatrixClick {
+    fn opens_editor(
+        &self,
+        pair: &RoutePair,
+        scene: usize,
+        revision: u64,
+        now: f64,
+        edit: bool,
+    ) -> bool {
+        &self.pair == pair
+            && self.scene == scene
+            && self.revision == revision
+            && (edit || now <= self.deadline)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn matrix_edit_cancels_only_the_pending_toggle_for_its_cell() {
+    let graph = Graph::new(0, 0);
+    let first = RoutePair::new(&graph, 0, 0);
+    let other = RoutePair::new(&graph, 0, 1);
+    let pending = MatrixClick {
+        pair: first.clone(),
+        was_on: true,
+        scene: 1,
+        revision: 3,
+        deadline: 1.3,
+    };
+    assert!(pending.opens_editor(&first, 1, 3, 1.2, false));
+    assert!(pending.opens_editor(&first, 1, 3, 1.4, true));
+    assert!(!pending.opens_editor(&first, 1, 3, 1.4, false));
+    assert!(!pending.opens_editor(&other, 1, 3, 1.2, false));
+    assert!(!pending.opens_editor(&first, 2, 3, 1.2, false));
+    assert!(!pending.opens_editor(&first, 1, 4, 1.2, false));
+}
+
 struct App {
     mcp_server: Option<soon_link_pro::mcp_transport::LocalServer>,
     mcp_enabled: bool,
@@ -110,6 +180,9 @@ struct App {
     driver_tools: driver_tools::Tools,
     selected: Option<usize>,
     route: Option<(usize, usize)>,
+    matrix_click: Option<MatrixClick>,
+    route_check_open: bool,
+    route_check_pair: Option<RoutePair>,
     rename: Option<(bool, usize)>,
     card_rename: Option<CardRename>,
     panic: bool,
@@ -286,6 +359,9 @@ impl App {
             driver_tools: driver_tools::Tools::default(),
             selected: None,
             route: None,
+            matrix_click: None,
+            route_check_open: false,
+            route_check_pair: None,
             rename: None,
             card_rename: None,
             panic: false,
@@ -548,6 +624,7 @@ impl App {
         let Some(action) = self.card_action.take() else {
             return;
         };
+        self.matrix_click = None;
         match action {
             CardAction::Hide { input, group } => {
                 let nodes = if input {
@@ -1106,6 +1183,12 @@ impl App {
                 .count();
             small(ui, &format!("{} 个显示通道", visible));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if action(ui, Icon::Info, "没声音？", self.route_check_open)
+                    .on_hover_text("检查指定输入到输出的接线、静音和设备状态")
+                    .clicked()
+                {
+                    self.route_check_open = true;
+                }
                 if action(ui, Icon::Channels, "通道管理", false)
                     .on_hover_text("按实际设备名称选择显示或隐藏，不改变已有接线")
                     .clicked()
@@ -1671,6 +1754,67 @@ impl App {
             }
         }
     }
+    fn apply_matrix_click(&mut self, click: MatrixClick) {
+        if click.scene != self.scene || click.revision != self.engine_revision {
+            return;
+        }
+        if let Some((i, o)) = click.pair.indices(&self.graph) {
+            let route = &mut self.graph.routes[i][o];
+            if route.on == click.was_on
+                && self.graph.inputs[i].visible
+                && self.graph.outputs[o].visible
+            {
+                route.on = !route.on;
+                self.dirty = true;
+                self.audio_sync_pending = true;
+            }
+        }
+    }
+
+    fn finish_matrix_click(&mut self, ctx: &Context) {
+        if self.tab != 1 {
+            self.matrix_click = None;
+            return;
+        }
+        if let Some(click) = &self.matrix_click {
+            let remaining = click.deadline - ctx.input(|input| input.time);
+            if remaining < 0.0 {
+                if let Some(click) = self.matrix_click.take() {
+                    self.apply_matrix_click(click);
+                    ctx.request_repaint();
+                }
+            } else {
+                ctx.request_repaint_after(Duration::from_secs_f64(remaining));
+            }
+        }
+    }
+
+    fn matrix_cell_click(&mut self, ui: &Ui, i: usize, o: usize, edit: bool) {
+        let pair = RoutePair::new(&self.graph, i, o);
+        let now = ui.input(|input| input.time);
+        if let Some(previous) = self.matrix_click.take() {
+            if previous.opens_editor(&pair, self.scene, self.engine_revision, now, edit) {
+                self.route = Some((i, o));
+                return;
+            }
+            self.apply_matrix_click(previous);
+        }
+        if edit {
+            self.route = Some((i, o));
+        } else {
+            let delay = ui
+                .ctx()
+                .options(|options| options.input_options.max_double_click_delay);
+            self.matrix_click = Some(MatrixClick {
+                pair,
+                was_on: self.graph.routes[i][o].on,
+                scene: self.scene,
+                revision: self.engine_revision,
+                deadline: now + delay,
+            });
+        }
+    }
+
     fn matrix(&mut self, ui: &mut Ui, height: f32) {
         let inputs = self
             .graph
@@ -1851,12 +1995,30 @@ impl App {
                                     self.graph.channel_name(false, o),
                                     if route.on { "已连接" } else { "未连接" }
                                 ));
-                                if response.secondary_clicked() || response.double_clicked() {
-                                    self.route = Some((i, o));
-                                } else if response.clicked() {
-                                    self.graph.routes[i][o].on = !route.on;
-                                    self.dirty = true;
-                                    self.audio_sync_pending = true;
+                                if response.secondary_clicked() || response.clicked() {
+                                    // A busy frame can receive both releases together.
+                                    // Only coalesce them if both belong to this cell.
+                                    let same_frame_double = response.double_clicked()
+                                        && ui.input(|input| {
+                                            input
+                                                .events
+                                                .iter()
+                                                .filter(|event| {
+                                                    matches!(event, Event::PointerButton {
+                                                    pos, button: PointerButton::Primary,
+                                                    pressed: false, ..
+                                                } if cell.contains(*pos))
+                                                })
+                                                .take(2)
+                                                .count()
+                                                == 2
+                                        });
+                                    self.matrix_cell_click(
+                                        ui,
+                                        i,
+                                        o,
+                                        response.secondary_clicked() || same_frame_double,
+                                    );
                                 }
                             }
                         }
@@ -2579,10 +2741,152 @@ impl App {
             }
         }
     }
+    fn route_check_window(&mut self, ctx: &Context) {
+        if !self.route_check_open {
+            return;
+        }
+        let mut open = true;
+        ui_shell::dialog("没声音？")
+            .open(&mut open)
+            .default_width(520.0)
+            .collapsible(false)
+            .show(ctx, |ui| {
+                ui_shell::intro(
+                    ui,
+                    "检查一条声音路径",
+                    "选择听不到的输入和输出，左右声道可分别检查。",
+                );
+                let selected = self
+                    .route_check_pair
+                    .as_ref()
+                    .and_then(|pair| pair.indices(&self.graph))
+                    .or_else(|| {
+                        self.graph.routes.iter().enumerate().find_map(|(i, row)| {
+                            row.iter().position(|route| route.on).map(|o| (i, o))
+                        })
+                    })
+                    .or_else(|| {
+                        (!self.graph.inputs.is_empty() && !self.graph.outputs.is_empty())
+                            .then_some((0, 0))
+                    });
+                let Some((mut i, mut o)) = selected else {
+                    ui.label("没有可检查的输入或输出。请先在通道管理中查看通道。");
+                    return;
+                };
+                for (input, index, label) in
+                    [(true, &mut i, "输入来源"), (false, &mut o, "输出目标")]
+                {
+                    let channels = if input {
+                        &self.graph.inputs
+                    } else {
+                        &self.graph.outputs
+                    };
+                    ui.label(label);
+                    ComboBox::from_id_salt(("route_check_channel", input))
+                        .width(420.0_f32.min(ui.available_width()))
+                        .height(250.0)
+                        .truncate()
+                        .selected_text(self.graph.channel_name(input, *index))
+                        .show_ui(ui, |ui| {
+                            for (n, channel) in channels.iter().enumerate() {
+                                let name =
+                                    self.graph.channel_name(input, n).replace(['\r', '\n'], " ");
+                                let suffix = if channel.visible { "" } else { " · 已隐藏" };
+                                let text = format!("{name}{suffix}");
+                                if ui
+                                    .add(Button::new(&text).selected(*index == n).truncate())
+                                    .on_hover_text(&text)
+                                    .clicked()
+                                {
+                                    *index = n;
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                }
+                self.route_check_pair = Some(RoutePair::new(&self.graph, i, o));
+                ui.separator();
+                let input = &self.graph.inputs[i];
+                let output = &self.graph.outputs[o];
+                if self.engine.is_none() {
+                    ui.colored_label(
+                        COLORS[3],
+                        if self.engine_busy {
+                            "引擎正在启动或更新，请稍候。"
+                        } else {
+                            "引擎未运行。请先启动音频，再看实时电平。"
+                        },
+                    );
+                    ui.add(Label::new(&self.status).wrap());
+                } else {
+                    let meter = |index: usize| {
+                        if self.levels.get(index).is_some_and(|level| *level > 0.0001) {
+                            "近期有信号"
+                        } else {
+                            "暂未检测到信号"
+                        }
+                    };
+                    ui.label(format!("输入电平（推子前）：{}", meter(i)));
+                    ui.label(format!(
+                        "输出总电平（可能来自其他输入或 DAW）：{}",
+                        meter(self.graph.inputs.len() + o)
+                    ));
+                    if let Some(state) = input
+                        .key
+                        .rsplit_once(':')
+                        .and_then(|(group, _)| self.app_capture_state(group))
+                    {
+                        ui.label(format!("应用采集：{} · {}", state.label(), state.detail()));
+                    }
+                }
+                if input.key.starts_with("system:") && !self.config.loopback {
+                    ui.colored_label(COLORS[3], "系统声音回录未启用。可在声卡设置中开启。");
+                }
+                let blocks =
+                    route_check::routing_blocks(input, self.graph.routes[i][o], output, self.panic);
+                if blocks.is_empty() {
+                    ui.label("接线已启用，沿途没有静音或零音量。");
+                } else {
+                    for block in blocks {
+                        ui.colored_label(COLORS[3], block);
+                    }
+                }
+                if let Some(bus) = output
+                    .key
+                    .strip_prefix("virtual:")
+                    .and_then(|key| key.split_once(':'))
+                    .and_then(|(bus, _)| bus.parse::<usize>().ok())
+                {
+                    if !self.config.virtual_devices {
+                        ui.label("Windows 虚拟设备未启用；仍可通过 DAW 虚拟输入接收。");
+                    } else if self.engine.is_some() {
+                        if let Some(name) = usb_audio::find_endpoint(&self.inputs, bus) {
+                            ui.label(format!("OBS 等软件请选择此录音设备：{name}"));
+                        } else {
+                            ui.colored_label(
+                                COLORS[3],
+                                format!("Windows 暂未检测到录音设备：{}", usb_audio::name(bus)),
+                            );
+                            small(
+                                ui,
+                                "可在「设置 → 虚拟设备与 DAW」查看状态；DAW 路径不依赖此录音设备。",
+                            );
+                        }
+                    }
+                }
+                small(
+                    ui,
+                    "这里检查工作台内的路径，无法得知 OBS 或 DAW 当前选了哪个设备。",
+                );
+            });
+        self.route_check_open = open;
+    }
+
     fn dialogs(&mut self, ctx: &Context) {
         if let Some((i, o)) = self.route {
             let mut open = true;
             let mut removed = false;
+            let mut open_check = false;
             ui_shell::dialog("连接控制")
                 .open(&mut open)
                 .default_width(360.0)
@@ -2597,6 +2901,11 @@ impl App {
                         .color(COLORS[o % COLORS.len()]),
                     );
                     small(ui, "调整这条连接的音量，不改变声道本身的音量。");
+                    if ui.button("检查这条接线…").clicked() {
+                        self.route_check_pair = Some(RoutePair::new(&self.graph, i, o));
+                        self.route_check_open = true;
+                        open_check = true;
+                    }
                     ui.add_space(10.0);
                     ui.spacing_mut().slider_width = 220.0;
                     let r = &mut self.graph.routes[i][o];
@@ -2628,7 +2937,7 @@ impl App {
                         removed = true;
                     }
                 });
-            if !open || removed {
+            if !open || removed || open_check {
                 self.route = None;
             }
         }
@@ -2753,6 +3062,7 @@ impl eframe::App for App {
                     .is_some_and(|r| r.hidden.load(std::sync::atomic::Ordering::Acquire)))
         {
             // Audio callbacks keep running independently. No canvas work while minimized.
+            self.matrix_click = None;
             if self.dirty && self.last_save.elapsed() > Duration::from_secs(3) {
                 self.save();
             }
@@ -2862,6 +3172,7 @@ impl eframe::App for App {
         self.about.show(ctx);
         self.application_picker(ctx);
         self.dialogs(ctx);
+        self.route_check_window(ctx);
         if self.selected.is_some_and(|index| {
             self.graph
                 .inputs
@@ -2871,6 +3182,7 @@ impl eframe::App for App {
             self.selected = None;
         }
         self.apply_card_action();
+        self.finish_matrix_click(ctx);
         if self.audio_sync_pending {
             if let Some(e) = &self.engine {
                 e.processor.sync(&self.graph, self.panic);
