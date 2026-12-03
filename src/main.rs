@@ -1183,12 +1183,6 @@ impl App {
                 .count();
             small(ui, &format!("{} 个显示通道", visible));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if action(ui, Icon::Info, "没声音？", self.route_check_open)
-                    .on_hover_text("检查指定输入到输出的接线、静音和设备状态")
-                    .clicked()
-                {
-                    self.route_check_open = true;
-                }
                 if action(ui, Icon::Channels, "通道管理", false)
                     .on_hover_text("按实际设备名称选择显示或隐藏，不改变已有接线")
                     .clicked()
@@ -3169,7 +3163,9 @@ impl eframe::App for App {
             self.settings_window(ctx);
         }
         self.channel_manager_window(ctx);
-        self.about.show(ctx);
+        if self.about.show(ctx) {
+            self.route_check_open = true;
+        }
         self.application_picker(ctx);
         self.dialogs(ctx);
         self.route_check_window(ctx);

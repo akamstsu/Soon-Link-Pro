@@ -27,9 +27,9 @@ pub struct About {
     logo: Option<TextureHandle>,
 }
 impl About {
-    pub fn show(&mut self, ctx: &Context) {
+    pub fn show(&mut self, ctx: &Context) -> bool {
         if !self.open {
-            return;
+            return false;
         }
         if self.logo.is_none() {
             if let Ok(image) =
@@ -49,6 +49,7 @@ impl About {
             }
         }
         let mut open = self.open;
+        let mut check_route = false;
         crate::ui_shell::dialog("关于与帮助 · Soon Link Pro").open(&mut open).default_width(690.0).collapsible(false).show(ctx, |ui| {
             crate::ui_shell::intro(ui, "Soon Link Pro", concat!("R", env!("CARGO_PKG_VERSION"), " · Windows 音频路由工作台"));
             ui.horizontal(|ui| {
@@ -88,6 +89,10 @@ impl About {
                     if crate::widgets::text_button(ui, "查看开源组件与完整许可", false).clicked() { self.tab = 2; }
                 });
             } else if self.tab == 1 {
+                check_route = crate::widgets::action(ui, crate::widgets::Icon::Help, "没声音？", false)
+                    .on_hover_text("检查指定输入到输出的接线、静音和设备状态")
+                    .clicked();
+                ui.add_space(8.0);
                 ScrollArea::vertical().id_salt("help_content").max_height((ctx.screen_rect().height()-300.0).clamp(160.0, 460.0)).show(ui, |ui| {
                     for (title, body) in [
                         ("01  按需要添加", "默认提供一组虚拟输入／输出，并显示全部硬件通道。添加应用时，Windows 会话中正在发声的程序优先，应用名称优先使用程序自带中文说明，可搜索名称或路径；检测在后台进行。通过通道管理，按实际设备名称显示需要的硬件输入和输出。隐藏不会删除接线，也不会静音。"),
@@ -125,7 +130,10 @@ impl About {
                 ui.label(RichText::new("完整清单、上游来源及许可文本也随包保存在 licenses / THIRD_PARTY_NOTICES.md。").size(11.0));
             }
         });
-        self.open = open;
+        self.open = open && !check_route;
+        if check_route {
+            self.selected = None;
+        }
         if let Some(index) = self.selected {
             let component = &components()[index];
             let mut license_open = true;
@@ -158,5 +166,6 @@ impl About {
                 self.selected = None;
             }
         }
+        check_route
     }
 }
