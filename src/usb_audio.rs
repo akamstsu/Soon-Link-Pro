@@ -168,7 +168,8 @@ impl Transport {
                         serial:format!("soon-link-pro-v1-{}-{}",bus+1,p.rate), sample_rate:p.rate,
                         playback_channels:2,capture_channels:2,
                         playback_name:Some(endpoint_name(&name(bus), bus, true)),
-                        capture_name:Some(endpoint_name(&name(bus), bus, false)),capture_connector:false};
+                        capture_name:Some(endpoint_name(&name(bus), bus, false)),capture_connector:false,
+                        endpoint_volume:true};
                     let streams=Arc::new(Streams{processor:p.clone(),bus,reader:Mutex::new(Reader::new(p.rate,buffer))});
                     server.add(&format!("1-{}",bus+1),Arc::new(Uac2Device::new(cfg,streams)?));
                 }
