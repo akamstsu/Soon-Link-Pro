@@ -10,7 +10,7 @@ use std::{
         Arc, Mutex,
     },
 };
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Node {
     #[serde(default)]
     pub visible: bool,
@@ -21,7 +21,7 @@ pub struct Node {
     pub fader: f32,
     pub mute: bool,
 }
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Route {
     pub on: bool,
     pub fader: f32,
@@ -39,8 +39,12 @@ impl Default for Route {
 fn legacy_bus_count() -> usize {
     4
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Graph {
+    #[serde(default)]
+    pub windows_only: std::collections::BTreeSet<usize>,
+    #[serde(default)]
+    pub matrix_only: std::collections::BTreeSet<usize>,
     #[serde(default)]
     pub card_names: std::collections::BTreeMap<String, String>,
     #[serde(default = "legacy_bus_count")]
@@ -71,8 +75,35 @@ fn app_key(exe: &str, ch: usize) -> String {
     format!("app:{}:{ch}", exe.to_lowercase())
 }
 impl Graph {
+    // Opening a device replaces generated channel labels. Those are not scene edits.
+    pub fn same_scene(&self, saved: &Self) -> bool {
+        let same_nodes = |current: &[Node], previous: &[Node]| {
+            current.len() == previous.len()
+                && current.iter().zip(previous).all(|(a, b)| {
+                    a == b
+                        || (a.key == b.key
+                            && a.key.starts_with("hardware:")
+                            && a.name == a.device_name
+                            && b.name == b.device_name
+                            && a.fader == b.fader
+                            && a.mute == b.mute
+                            && a.visible == b.visible)
+                })
+        };
+        self.card_names == saved.card_names
+            && self.bus_count == saved.bus_count
+            && self.windows_only == saved.windows_only
+            && self.matrix_only == saved.matrix_only
+            && self.applications == saved.applications
+            && same_nodes(&self.inputs, &saved.inputs)
+            && same_nodes(&self.outputs, &saved.outputs)
+            && self.routes == saved.routes
+    }
+
     pub fn new(ni: usize, no: usize) -> Self {
         let mut g = Self {
+            windows_only: Default::default(),
+            matrix_only: Default::default(),
             card_names: Default::default(),
             bus_count: 1,
             inputs: Vec::new(),
@@ -434,6 +465,13 @@ impl Graph {
             }
         }
         self.bus_count -= 1;
+        self.windows_only = self
+            .windows_only
+            .iter()
+            .copied()
+            .filter(|&i| i != bus)
+            .map(|i| if i > bus { i - 1 } else { i })
+            .collect();
         self.card_names = std::mem::take(&mut self.card_names)
             .into_iter()
             .filter_map(|(key, name)| {
@@ -695,6 +733,8 @@ pub struct Config {
     pub output_pair: i32,
     pub loopback: bool,
     pub virtual_devices: bool,
+    // Retain the identifier previously generated from the user's sample rate.
+    pub usb_identity_rate: u32,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -709,6 +749,7 @@ impl Default for Config {
             output_pair: 0,
             loopback: false,
             virtual_devices: true,
+            usb_identity_rate: 0,
         }
     }
 }
@@ -720,6 +761,8 @@ enum Source {
     App(usize, usize),
 }
 pub struct Plan {
+    windows_only: Vec<bool>,
+    matrix_only: Vec<bool>,
     connections: Vec<(usize, usize, f32)>,
     input_gain: Vec<f32>,
     output_gain: Vec<f32>,
@@ -750,6 +793,8 @@ pub struct Processor {
     retired_plans: Mutex<Vec<Arc<Plan>>>,
     pub frames: AtomicU64,
     pub clips: AtomicU64,
+    pub mix_peaks: Vec<AtomicU32>,
+    pub overlaps: Vec<AtomicU64>,
     pub errors: Mutex<Vec<String>>,
     pub rate: u32,
     pid: u32,
@@ -834,6 +879,7 @@ impl Processor {
                 }
             })
             .collect();
+        let initial = Plan::silent(g.bus_count, no, g.inputs.len(), g.outputs.len());
         let p = Arc::new(Self {
             buses,
             virtual_buses: g.bus_count,
@@ -857,22 +903,37 @@ impl Processor {
             peaks: (0..g.inputs.len() + g.outputs.len())
                 .map(|_| AtomicU32::new(0))
                 .collect(),
-            plan: Mutex::new(Arc::new(Plan {
-                connections: Vec::new(),
-                input_gain: Vec::new(),
-                output_gain: Vec::new(),
-            })),
+            plan: Mutex::new(Arc::new(initial)),
             retired_plans: Mutex::new(Vec::new()),
             frames: AtomicU64::new(0),
             clips: AtomicU64::new(0),
+            mix_peaks: (0..(g.bus_count + no) * 2)
+                .map(|_| AtomicU32::new(0))
+                .collect(),
+            overlaps: (0..g.bus_count + no).map(|_| AtomicU64::new(0)).collect(),
             errors: Mutex::new(Vec::new()),
             rate: c.rate,
             pid,
         });
-        p.sync(g, false);
         Ok(p)
     }
     pub fn sync(&self, g: &Graph, panic: bool) {
+        self.publish(Arc::new(Plan::from_graph(g, panic)));
+    }
+}
+impl Plan {
+    // Only the UI may arm a matching revision, after reconciling pending edits.
+    fn silent(buses: usize, physical: usize, inputs: usize, outputs: usize) -> Self {
+        Self {
+            windows_only: vec![true; buses],
+            matrix_only: vec![true; physical],
+            connections: Vec::new(),
+            input_gain: vec![0.0; inputs],
+            output_gain: vec![0.0; outputs],
+        }
+    }
+
+    fn from_graph(g: &Graph, panic: bool) -> Self {
         let node_gain = |n: &Node| if n.mute { 0.0 } else { gain(n.fader) };
         let mut connections = Vec::new();
         for (i, row) in g.routes.iter().enumerate() {
@@ -885,7 +946,13 @@ impl Processor {
                 }
             }
         }
-        let new_plan = Arc::new(Plan {
+        Self {
+            windows_only: (0..g.bus_count)
+                .map(|b| g.windows_only.contains(&b))
+                .collect(),
+            matrix_only: (0..g.counts().1)
+                .map(|ch| g.matrix_only.contains(&ch))
+                .collect(),
             connections,
             input_gain: g
                 .inputs
@@ -897,7 +964,19 @@ impl Processor {
                 .iter()
                 .map(|n| if panic { 0.0 } else { node_gain(n) })
                 .collect(),
-        });
+        }
+    }
+}
+impl Processor {
+    pub fn silence(&self) {
+        self.publish(Arc::new(Plan::silent(
+            self.virtual_buses,
+            self.physical_outputs,
+            self.sources.len(),
+            self.output_ports.len(),
+        )));
+    }
+    fn publish(&self, new_plan: Arc<Plan>) {
         let old = std::mem::replace(&mut *self.plan.lock().unwrap(), new_plan);
         let mut retired = self.retired_plans.lock().unwrap();
         retired.retain(|plan| Arc::strong_count(plan) > 1);
@@ -916,6 +995,8 @@ impl Processor {
     }
     fn begin(&self, scratch: &mut FrameScratch) {
         scratch.peaks.fill(0.0);
+        scratch.mix_peaks.fill(0.0);
+        scratch.overlaps.fill(false);
         scratch.processed_frames = 0;
         scratch.clips = 0;
         let now = clock_ms();
@@ -958,7 +1039,13 @@ impl Processor {
             } else {
                 [0.0; 2]
             };
-            scratch.virtuals[bus] = [windows[0] + asio[0], windows[1] + asio[1]];
+            scratch.observe(bus, windows[0], asio[0]);
+            scratch.observe(bus, windows[1], asio[1]);
+            scratch.virtuals[bus] = if plan.windows_only[bus] {
+                windows
+            } else {
+                [windows[0] + asio[0], windows[1] + asio[1]]
+            };
         }
         let h = self.hardware.shared();
         let mut direct = [0.0; MAX_HARDWARE_CHANNELS];
@@ -1000,7 +1087,13 @@ impl Processor {
         for (o, &(kind, a, b)) in self.output_ports.iter().enumerate() {
             let value = scratch.mixed[o]
                 + if kind == 0 {
-                    direct[a] * plan.output_gain[o]
+                    let daw = direct[a] * plan.output_gain[o];
+                    scratch.observe(self.virtual_buses + a, scratch.mixed[o], daw);
+                    if plan.matrix_only[a] {
+                        0.0
+                    } else {
+                        daw
+                    }
                 } else {
                     0.0
                 };
@@ -1034,6 +1127,16 @@ impl Processor {
     }
 
     fn finish(&self, scratch: &FrameScratch) {
+        for (meter, peak) in self.mix_peaks.iter().zip(&scratch.mix_peaks) {
+            if *peak > 0.0 {
+                meter.fetch_max(peak.to_bits(), Ordering::Relaxed);
+            }
+        }
+        for (count, overlap) in self.overlaps.iter().zip(&scratch.overlaps) {
+            if *overlap {
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         // Publish once per audio block instead of an atomic read/modify/write
         // for every sample and every meter. UI polling still receives each block's peak.
         for (index, &peak) in scratch.peaks.iter().enumerate() {
@@ -1096,6 +1199,8 @@ impl Drop for Processor {
 }
 
 struct FrameScratch {
+    mix_peaks: Vec<f32>,
+    overlaps: Vec<bool>,
     windows_readers: Vec<AdaptiveReader>,
     asio_readers: Vec<AdaptiveReader>,
     asio_clients: Vec<bool>,
@@ -1111,8 +1216,17 @@ struct FrameScratch {
     apps: Vec<[f32; 2]>,
 }
 impl FrameScratch {
+    fn observe(&mut self, slot: usize, a: f32, b: f32) {
+        let (a, b) = (a.abs(), b.abs());
+        self.mix_peaks[slot * 2] = self.mix_peaks[slot * 2].max(a);
+        self.mix_peaks[slot * 2 + 1] = self.mix_peaks[slot * 2 + 1].max(b);
+        self.overlaps[slot] |= a > 0.0001 && b > 0.0001;
+    }
+
     fn new(p: &Processor) -> Self {
         Self {
+            mix_peaks: vec![0.0; p.mix_peaks.len()],
+            overlaps: vec![false; p.overlaps.len()],
             windows_readers: (0..p.virtual_buses)
                 .map(|_| AdaptiveReader::new(p.rate, p.buffer))
                 .collect(),
@@ -1143,6 +1257,13 @@ struct NativeState {
 }
 unsafe impl Send for NativeState {}
 static NATIVE: Mutex<Option<NativeState>> = Mutex::new(None);
+// One physical ASIO backend at a time. Notifications may race the buffer callback.
+static ASIO_EVENTS: AtomicU32 = AtomicU32::new(0);
+static ASIO_RATE: AtomicU32 = AtomicU32::new(0);
+
+pub fn take_asio_events() -> u32 {
+    ASIO_EVENTS.swap(0, Ordering::AcqRel)
+}
 unsafe extern "C" fn switch(index: i32, _: i32) {
     if !(0..2).contains(&index) {
         return;
@@ -1181,21 +1302,29 @@ unsafe extern "C" fn switch(index: i32, _: i32) {
         }
     }
 }
-unsafe extern "C" fn changed(_: f64) {
-    if let Ok(s) = NATIVE.try_lock() {
-        if let Some(s) = s.as_ref() {
-            if let Ok(mut e) = s.processor.errors.try_lock() {
-                e.push("声卡采样率改变，请停止 DAW 后重启引擎".into());
-            }
-        }
+pub fn asio_reason(flags: u32) -> String {
+    [
+        (1, "采样率变化"),
+        (2, "驱动请求重置"),
+        (4, "缓冲变化"),
+        (8, "驱动请求重新同步"),
+    ]
+    .into_iter()
+    .filter_map(|(bit, reason)| (flags & bit != 0).then_some(reason))
+    .collect::<Vec<_>>()
+    .join("、")
+}
+unsafe extern "C" fn changed(rate: f64) {
+    if (rate - ASIO_RATE.load(Ordering::Acquire) as f64).abs() > 1.0 {
+        ASIO_EVENTS.fetch_or(1, Ordering::Release);
     }
 }
 unsafe extern "C" fn message(selector: i32, value: i32, _: *mut c_void, _: *mut f64) -> i32 {
     match selector {
         1 => matches!(value, 1 | 2 | 3 | 4 | 5) as i32,
         2 => 2,
-        3 | 4 | 5 => {
-            changed(0.0);
+        3..=5 => {
+            ASIO_EVENTS.fetch_or(1 << (selector - 2), Ordering::Release);
             1
         }
         _ => 0,
@@ -1454,6 +1583,8 @@ impl Engine {
             if let Some(t) = types.iter().find(|t| !asio::supported(**t)) {
                 return Err(format!("不支持声卡样本格式 {t}"));
             }
+            ASIO_RATE.store(c.rate, Ordering::Release);
+            ASIO_EVENTS.store(0, Ordering::Release);
             a.create(
                 &mut buffers,
                 c.buffer,
@@ -1585,10 +1716,19 @@ impl Engine {
             }
         };
         if c.virtual_devices && g.bus_count > 0 {
-            engine.system_transport = Some(crate::usb_audio::Transport::start(
+            match crate::usb_audio::Transport::start(
                 engine.processor.clone(),
                 c.buffer,
-            )?);
+                c.usb_identity_rate,
+            ) {
+                Ok(transport) => engine.system_transport = Some(transport),
+                Err(error) => {
+                    crate::usb_audio::log(&error);
+                    if let Ok(mut errors) = engine.processor.errors.lock() {
+                        errors.push(error);
+                    }
+                }
+            }
         }
         engine.app_captures = g
             .applications
@@ -1749,6 +1889,48 @@ fn decode_asio_name(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod note_tests {
     use super::*;
+
+    #[test]
+    fn master_mute_blocks_routes_and_both_hardware_directions() {
+        let mut graph = Graph::new(2, 2);
+        graph.routes[0][0].on = true;
+        let muted = Plan::from_graph(&graph, true);
+        let initial = Plan::silent(1, 2, graph.inputs.len(), graph.outputs.len());
+        assert_eq!(initial.input_gain, muted.input_gain);
+        assert_eq!(initial.output_gain, muted.output_gain);
+        assert!(initial.connections.is_empty());
+        assert_eq!(initial.matrix_only, vec![true, true]);
+        assert!(muted.connections.is_empty());
+        assert!(muted.input_gain.iter().all(|&g| g == 0.0));
+        assert!(muted.output_gain.iter().all(|&g| g == 0.0));
+        let live = Plan::from_graph(&graph, false);
+        assert_eq!(live.connections, vec![(0, 0, 1.0)]);
+    }
+
+    #[test]
+    fn device_labels_are_not_scene_edits_but_routes_are() {
+        let saved = Graph::new(2, 2);
+        let mut current = saved.clone();
+        current.set_device_names(true, &["Mic".into(), "Line".into()]);
+        assert!(current.same_scene(&saved));
+        current.routes[0][1].on = true;
+        assert!(!current.same_scene(&saved));
+    }
+
+    #[test]
+    fn exclusions_follow_remaining_bus_and_survive_scene_reload() {
+        let mut graph = Graph::new(2, 2);
+        graph.add_bus().unwrap();
+        graph.add_bus().unwrap();
+        graph.windows_only.insert(2);
+        graph.matrix_only.insert(1);
+        graph.remove_bus(0).unwrap();
+        let saved = serde_json::to_value(graph).unwrap();
+        let restored = Graph::from_value(saved).unwrap();
+        let plan = Plan::from_graph(&restored, false);
+        assert_eq!(plan.windows_only, vec![false, true]);
+        assert_eq!(plan.matrix_only, vec![false, true]);
+    }
 
     #[test]
     fn group_notes_keep_original_names_and_directions_after_reload() {

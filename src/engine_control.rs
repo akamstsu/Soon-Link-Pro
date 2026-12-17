@@ -95,7 +95,13 @@ impl Controller {
                                                 .system_transport
                                                 .as_ref()
                                                 .map(|transport| transport.status())
-                                                .unwrap_or_else(crate::usb_audio::driver_status),
+                                                .unwrap_or_else(|| {
+                                                    if config.virtual_devices {
+                                                        crate::usb_audio::driver_status()
+                                                    } else {
+                                                        "Windows 虚拟设备已禁用".into()
+                                                    }
+                                                }),
                                         ));
                                         let snapshot = Snapshot {
                                             processor: active.processor.clone(),

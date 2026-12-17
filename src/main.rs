@@ -3,12 +3,15 @@ mod about;
 mod app_updates;
 mod asio;
 mod audio;
+mod diagnostics;
 mod driver_tools;
 mod engine_control;
 mod mcp;
 mod process_capture;
 mod route_check;
 mod runtime;
+mod settings_store;
+mod tool_window;
 mod ui_shell;
 mod usb_audio;
 mod widgets;
@@ -19,6 +22,7 @@ use std::{
     path::PathBuf,
     time::{Duration, Instant},
 };
+use tool_window::Tool;
 use widgets::{action, icon_at, Icon};
 const BG: Color32 = Color32::from_rgb(14, 16, 20);
 const PANEL: Color32 = Color32::from_rgb(20, 23, 29);
@@ -73,6 +77,7 @@ enum CardAction {
     RemoveApp(String),
 }
 struct CardRename {
+    in_manager: bool,
     input: bool,
     group: String,
     draft: String,
@@ -165,6 +170,11 @@ struct App {
     engine: Option<engine_control::Snapshot>,
     engine_controller: engine_control::Controller,
     engine_revision: u64,
+    last_recovery: Option<Instant>,
+    settings_draft: Option<Config>,
+    diagnostics: diagnostics::Report,
+    scene_request: Option<usize>,
+    save_blocked: bool,
     engine_wanted: bool,
     engine_busy: bool,
     restart_at: Option<Instant>,
@@ -267,15 +277,14 @@ impl App {
             .insert(TextStyle::Button, FontId::proportional(13.0));
         ui_shell::refine_style(&mut style);
         cc.egui_ctx.set_style(style);
-        let saved = std::fs::read(data_path())
-            .or_else(|_| std::fs::read(legacy_data_path()))
-            .or_else(|_| std::fs::read(legacy_data_path().with_file_name("patchbay-settings.json")))
-            .ok()
-            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
-        let config = saved
+        let (saved, warning, save_blocked) = settings_store::load(&data_path());
+        let mut config = saved
             .as_ref()
             .and_then(|s| serde_json::from_value::<Config>(s["config"].clone()).ok())
             .unwrap_or_default();
+        if config.usb_identity_rate == 0 {
+            config.usb_identity_rate = config.rate;
+        }
         let graph = saved
             .as_ref()
             .and_then(|s| Graph::from_value(s["graph"].clone()))
@@ -325,7 +334,7 @@ impl App {
         let (inputs, outputs) = audio::wasapi_devices();
         let asios = asio::devices();
         ui_shell::apply_system_corners(cc);
-        let automatic_audio = screenshot.is_none();
+        let automatic_audio = screenshot.is_none() && !save_blocked;
         let mut app = Self {
             mcp_server: None,
             mcp_enabled,
@@ -344,6 +353,11 @@ impl App {
             engine: None,
             engine_controller: engine_control::Controller::new(),
             engine_revision: 0,
+            last_recovery: None,
+            settings_draft: None,
+            diagnostics: diagnostics::Report::default(),
+            scene_request: None,
+            save_blocked,
             engine_wanted: automatic_audio,
             engine_busy: automatic_audio,
             restart_at: automatic_audio.then(Instant::now),
@@ -368,7 +382,7 @@ impl App {
             levels: Vec::new(),
             last_levels: Instant::now(),
             last_devices: Instant::now(),
-            status: "正在自动启动音频引擎…".into(),
+            status: warning.unwrap_or_else(|| "正在自动启动音频引擎…".into()),
             system_status: usb_audio::driver_status(),
             app_picker: false,
             app_candidates: Vec::new(),
@@ -481,6 +495,11 @@ impl App {
         );
     }
     fn save(&mut self) {
+        self.last_save = Instant::now();
+        if self.save_blocked {
+            self.status = "配置读取失败，已禁止覆盖。请恢复设置文件后重启。".into();
+            return;
+        }
         let saved = Saved {
             config: self.config.clone(),
             graph: self.graph.clone(),
@@ -493,18 +512,21 @@ impl App {
         };
         if let Ok(bytes) = serde_json::to_vec_pretty(&saved) {
             let p = data_path();
-            let tmp = p.with_extension("json.tmp");
-            let prepared = p.parent().map(std::fs::create_dir_all).unwrap_or(Ok(()));
-            match prepared
-                .and_then(|_| std::fs::write(&tmp, bytes))
-                .and_then(|_| std::fs::rename(&tmp, p))
-            {
+            match settings_store::write(&p, &bytes) {
                 Ok(()) => {
                     self.dirty = false;
                     self.last_save = Instant::now();
                 }
-                Err(e) => self.status = format!("保存失败：{e}"),
+                Err(e) => {
+                    self.dirty = true;
+                    self.status = format!("保存失败：{e}");
+                }
             }
+        }
+    }
+    fn disarm(&mut self) {
+        if let Some(engine) = self.engine.take() {
+            engine.processor.silence();
         }
     }
     fn queue_restart(&mut self) {
@@ -512,7 +534,7 @@ impl App {
             return;
         }
         self.engine_revision = self.engine_revision.wrapping_add(1);
-        self.engine = None;
+        self.disarm();
         self.engine_busy = true;
         self.restart_at = Some(Instant::now() + Duration::from_millis(250));
         self.selected = None;
@@ -522,6 +544,25 @@ impl App {
         self.status = "正在自动更新音频布局，声音会短暂中断…".into();
     }
     fn poll_engine(&mut self) {
+        let flags = if self.engine.is_some() && self.config.backend == 1 {
+            audio::take_asio_events()
+        } else {
+            0
+        };
+        if flags != 0 {
+            let reason = audio::asio_reason(flags);
+            if self
+                .last_recovery
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(15))
+            {
+                self.status = format!("{reason}：短时间重复请求，已暂停自动重启，请检查声卡设置");
+            } else {
+                self.last_recovery = Some(Instant::now());
+                self.queue_restart();
+                self.status = format!("{reason}，正在重新打开声卡…");
+            }
+            usb_audio::log(&self.status);
+        }
         while let Some(event) = self.engine_controller.poll() {
             match event {
                 engine_control::Event::Started {
@@ -535,6 +576,10 @@ impl App {
                     let (inputs, outputs) = graph.counts();
                     // Keep edits made while opening the device; only reconcile hardware metadata.
                     self.graph.reconfigure(inputs, outputs);
+                    self.selected = None;
+                    self.route = None;
+                    self.rename = None;
+                    self.matrix_click = None;
                     for (current, received) in [
                         (&mut self.graph.inputs, &graph.inputs),
                         (&mut self.graph.outputs, &graph.outputs),
@@ -611,7 +656,7 @@ impl App {
             self.engine_busy = false;
             self.restart_at = None;
             self.engine_revision = self.engine_revision.wrapping_add(1);
-            self.engine = None;
+            self.disarm();
             self.engine_controller.stop(self.engine_revision);
             self.levels.fill(0.0);
             self.status = "音频引擎已暂停；点击启动可恢复".into();
@@ -739,9 +784,11 @@ impl App {
                         )
                         .clicked()
                         {
+                            Tool::Help.focus(ctx);
                             self.about.open = true;
                         }
                         if action(ui, Icon::Settings, "设置", self.settings).clicked() {
+                            Tool::Settings.focus(ctx);
                             self.settings = true;
                         }
                         ui.add_space(8.0);
@@ -804,6 +851,54 @@ impl App {
             });
     }
 
+    fn switch_scene(&mut self, index: usize) {
+        if index == self.scenes.len() {
+            let (ni, no) = self.graph.counts();
+            let mut graph = Graph::new(ni, no);
+            graph.routes.iter_mut().flatten().for_each(|r| r.on = false);
+            self.scenes.push(Scene {
+                name: format!("自定义场景 {}", index + 1),
+                graph,
+            });
+        }
+        let mut next = self.scenes[index].graph.clone();
+        let hot = self.engine.is_some()
+            && self.graph.bus_count == next.bus_count
+            && self.graph.applications == next.applications;
+        if hot {
+            let (ni, no) = self.graph.counts();
+            next.reconfigure(ni, no);
+            for (input, nodes) in [(true, &self.graph.inputs), (false, &self.graph.outputs)] {
+                let names: Vec<_> = nodes
+                    .iter()
+                    .filter(|n| n.key.starts_with("hardware:"))
+                    .map(|n| n.device_name.clone())
+                    .collect();
+                next.set_device_names(input, &names);
+            }
+        }
+        self.selected = None;
+        self.route = None;
+        self.rename = None;
+        self.card_rename = None;
+        self.matrix_click = None;
+        self.levels.fill(0.0);
+        self.scene = index;
+        self.graph = next;
+        self.dirty = true;
+        self.audio_sync_pending = true;
+        self.status = "场景已切换".into();
+        if !hot {
+            self.queue_restart();
+        }
+    }
+    fn request_scene(&mut self, index: usize) {
+        if !self.graph.same_scene(&self.scenes[self.scene].graph) {
+            self.scene_request = Some(index);
+        } else {
+            self.switch_scene(index);
+        }
+    }
     fn scene_bar(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             ui.spacing_mut().interact_size.y = 36.0;
@@ -813,52 +908,26 @@ impl App {
             let mut selected = self.scene;
             ComboBox::from_id_salt("scenes")
                 .width(205.0)
-                .selected_text(&self.scenes[self.scene].name)
+                .selected_text(if !self.graph.same_scene(&self.scenes[self.scene].graph) {
+                    format!("{} · 未保存", self.scenes[self.scene].name)
+                } else {
+                    self.scenes[self.scene].name.clone()
+                })
                 .show_ui(ui, |ui| {
                     for (i, scene) in self.scenes.iter().enumerate() {
                         ui.selectable_value(&mut selected, i, &scene.name);
                     }
                 });
             if selected != self.scene {
-                self.engine = None;
-                self.selected = None;
-                self.route = None;
-                self.rename = None;
-                self.levels.fill(0.0);
-                self.scene = selected;
-                self.graph = self.scenes[selected].graph.clone();
-                self.dirty = true;
-                self.audio_sync_pending = true;
-                self.queue_restart();
-                self.status = "场景已切换，正在自动更新音频".into();
+                self.request_scene(selected);
             }
             ui.menu_button("＋ 新建", |ui| {
                 if ui.button("新建空白场景").clicked() {
-                    let (ni, no) = self.graph.counts();
-                    let mut g = Graph::new(ni, no);
-                    for row in &mut g.routes {
-                        for route in row {
-                            route.on = false;
-                        }
-                    }
-                    self.engine = None;
-                    self.selected = None;
-                    self.route = None;
-                    self.rename = None;
-                    self.levels.fill(0.0);
-                    self.scene = self.scenes.len();
-                    self.graph = g.clone();
-                    self.scenes.push(Scene {
-                        name: format!("自定义场景 {}", self.scene + 1),
-                        graph: g,
-                    });
-                    self.dirty = true;
-                    self.audio_sync_pending = true;
-                    self.queue_restart();
-                    self.status = "空白场景已创建，按需添加通道即可".into();
+                    self.request_scene(self.scenes.len());
                     ui.close_menu();
                 }
                 if ui.button("复制当前场景").clicked() {
+                    self.scene_request = None;
                     self.scene = self.scenes.len();
                     self.scenes.push(Scene {
                         name: format!("场景副本 {}", self.scene + 1),
@@ -875,7 +944,7 @@ impl App {
                     scene.graph = self.graph.clone();
                 }
                 self.save();
-                if !self.dirty {
+                if !self.dirty && !self.save_blocked {
                     self.status = "当前场景已保存".into();
                 }
             }
@@ -995,6 +1064,7 @@ impl App {
     fn open_card_rename(&mut self, input: bool, group: &str) {
         self.rename = None;
         self.card_rename = Some(CardRename {
+            in_manager: false,
             input,
             group: group.into(),
             draft: self.graph.card_name(input, group).unwrap_or("").into(),
@@ -1187,12 +1257,14 @@ impl App {
                     .on_hover_text("按实际设备名称选择显示或隐藏，不改变已有接线")
                     .clicked()
                 {
+                    Tool::Channels.focus(ui.ctx());
                     self.channel_manager = true;
                 }
                 if action(ui, Icon::Plus, "虚拟总线", false).clicked() {
                     self.add_virtual_bus();
                 }
                 if action(ui, Icon::Plus, "添加应用", false).clicked() {
+                    Tool::Applications.focus(ui.ctx());
                     self.refresh_app_candidates();
                     self.app_picker = true;
                 }
@@ -2045,7 +2117,7 @@ impl App {
             return;
         }
         let mut open = true;
-        ui_shell::dialog("通道管理").open(&mut open).default_size([680.0,520.0]).collapsible(false).show(ctx,|ui| {
+        Tool::Channels.show(ctx, &mut open, |ui| {
             ui_shell::intro(ui,"自定义通道","只显示需要的通道，让工作台保持清晰。");
             ui.horizontal(|ui| {for (index,title) in ["虚拟总线","硬件输入","硬件输出","系统声音"].iter().enumerate() {
                 if button(ui,*title,self.channel_tab==index).clicked() {self.channel_tab=index;}
@@ -2053,7 +2125,7 @@ impl App {
             ui.add_space(8.0);small(ui,"勾选表示在跳线面板和矩阵中显示；取消勾选不会删除接线或停止音频。");ui.add_space(8.0);
             if self.channel_tab==0 {
                 ui.horizontal(|ui| {if button(ui,"＋ 添加虚拟总线",true).clicked() {self.add_virtual_bus();}small(ui,"按需添加，不设固定组数上限");});
-                ScrollArea::vertical().id_salt("virtual_bus_manager").max_height((ctx.screen_rect().height()-310.0).clamp(140.0,350.0)).show(ui,|ui| {
+                ScrollArea::vertical().id_salt("virtual_bus_manager").show(ui,|ui| {
                     for bus in 0..self.graph.bus_count {
                         ui_shell::section().show(ui,|ui| {
                             ui.horizontal(|ui| {ui.label(RichText::new(format!("虚拟总线 {}", bus + 1)).color(COLORS[(bus+1)%COLORS.len()]).strong());
@@ -2067,7 +2139,7 @@ impl App {
                                     ui.label(format!("{}：{}", if input { "输入通道组" } else { "输出通道组" }, self.graph.virtual_name(input, bus)));
                                     if button(ui, "设置备注…", false).clicked() {
                                         let group = format!("virtual:{bus}");
-                                        self.card_rename = Some(CardRename { input, draft: self.graph.card_name(input, &group).unwrap_or("").to_owned(), group, focus: true });
+                                        self.card_rename = Some(CardRename { in_manager: true, input, draft: self.graph.card_name(input, &group).unwrap_or("").to_owned(), group, focus: true });
                                     }
                                 });
                             }
@@ -2088,7 +2160,7 @@ impl App {
                 let nodes=if input {&mut self.graph.inputs} else {&mut self.graph.outputs};
                 let prefix=if system {"system:"} else {"hardware:"};
                 ui.horizontal(|ui| {for (label,value) in [("全部显示",true),("全部隐藏",false)] {if ui.button(label).clicked() {for node in nodes.iter_mut().filter(|n|n.key.starts_with(prefix)) {node.visible=value;}self.dirty=true;}}});
-                ScrollArea::vertical().id_salt("physical_channel_manager").max_height((ctx.screen_rect().height()-310.0).clamp(140.0,355.0)).show(ui,|ui| {
+                ScrollArea::vertical().id_salt("physical_channel_manager").show(ui,|ui| {
                     let mut count=0;
                     for node in nodes.iter_mut().filter(|n|n.key.starts_with(prefix)) {count+=1;
                         let label=display_names.get(&node.key).unwrap_or(&node.device_name);
@@ -2098,18 +2170,21 @@ impl App {
                     if count==0 {ui.label("没有可用通道，请在设置中选择已连接的音频设备并刷新。");}
                 });
             }
+            self.rename_dialog(ui.ctx(), true);
         });
+        if !open && self.card_rename.as_ref().is_some_and(|r| r.in_manager) {
+            self.card_rename = None;
+        }
         self.channel_manager = open;
     }
     fn settings_window(&mut self, ctx: &Context) {
-        let previous_config = self.config.clone();
+        let mut draft = self
+            .settings_draft
+            .take()
+            .unwrap_or_else(|| self.config.clone());
+        let mut apply = false;
         let mut open = self.settings;
-        ui_shell::dialog("工作台设置")
-            .open(&mut open)
-            .default_width(660.0)
-            .min_width(540.0)
-            .collapsible(false)
-            .show(ctx, |ui| {
+        Tool::Settings.show(ctx, &mut open, |ui| {
                 ui_shell::intro(ui, "音频工作台", "选择音频后端、管理虚拟设备及 DAW 接入。");
                 ui.horizontal(|ui| {
                     for (i, t) in ["声卡与音频", "虚拟设备与 DAW", "界面与性能", "Agent / MCP"].iter().enumerate() {
@@ -2121,7 +2196,6 @@ impl App {
                 ui.add_space(12.0);
                 ScrollArea::vertical()
                     .id_salt("settings_content")
-                    .max_height((ctx.screen_rect().height() - 235.0).max(180.0))
                     .show(ui, |ui| {
                         ui_shell::section().show(ui, |ui| {
                             ui.set_width(ui.available_width());
@@ -2137,13 +2211,13 @@ impl App {
                     small(ui, "窗口失去焦点时自动降低动效刷新频率；最小化后停止绘制面板，音频引擎继续工作。");
                     small(ui, "复杂工程或直播时可关闭动效。实际 CPU 占用和音频稳定性取决于声卡、缓冲及接线数量。");
                     ui.add_space(14.0);
-                    if button(ui,"保存偏好",true).clicked() { self.save(); self.status = "界面偏好已保存".into(); }
+                    if button(ui,"保存偏好",true).clicked() { self.save(); if !self.dirty && !self.save_blocked { self.status = "界面偏好已保存".into(); } }
                 } else if self.settings_tab == 1 {
-                    self.windows_panel(ui);
+                    self.windows_panel(ui, &mut draft.virtual_devices);
                             } else if self.settings_tab == 0 {
                                 if self.engine.is_some() {
                                     ui.label(
-                                        RichText::new("更改设备设置会自动重启音频，声音将短暂中断。")
+                                        RichText::new("点击应用后才重启音频，声音将短暂中断。关闭窗口放弃修改。")
                                             .color(COLORS[3]),
                                     );
                                 }
@@ -2151,12 +2225,12 @@ impl App {
                                     ui.add_space(8.0);
                                     ui.horizontal(|ui| {
                                         ui.selectable_value(
-                                            &mut self.config.backend,
+                                            &mut draft.backend,
                                             0,
                                             "Windows 音频 · 板载 / USB",
                                         );
                                         ui.selectable_value(
-                                            &mut self.config.backend,
+                                            &mut draft.backend,
                                             1,
                                             "原生 ASIO · 专业声卡",
                                         );
@@ -2166,14 +2240,14 @@ impl App {
                             .num_columns(2)
                             .spacing(vec2(20.0, 15.0))
                             .show(ui, |ui| {
-                                if self.config.backend == 1 {
+                                if draft.backend == 1 {
                                     ui.label("ASIO 声卡");
                                     ComboBox::from_id_salt("asio_device")
                                         .width(340.0)
-                                        .selected_text(if self.config.asio_name.is_empty() {
+                                        .selected_text(if draft.asio_name.is_empty() {
                                             "选择 ASIO 驱动"
                                         } else {
-                                            &self.config.asio_name
+                                            &draft.asio_name
                                         })
                                         .show_ui(ui, |ui| {
                                             for d in &self.asios {
@@ -2181,7 +2255,7 @@ impl App {
                                                     && !d.name.starts_with("Patchbay ASIO")
                                                 {
                                                     ui.selectable_value(
-                                                        &mut self.config.asio_name,
+                                                        &mut draft.asio_name,
                                                         d.name.clone(),
                                                         &d.name,
                                                     );
@@ -2196,19 +2270,19 @@ impl App {
                                     ui.label("输入设备");
                                     ComboBox::from_id_salt("input_device")
                                         .width(340.0)
-                                        .selected_text(if self.config.input.is_empty() {
+                                        .selected_text(if draft.input.is_empty() {
                                             "默认输入设备"
                                         } else {
-                                            &self.config.input
+                                            &draft.input
                                         })
                                         .show_ui(ui, |ui| {
                                             ui.selectable_value(
-                                                &mut self.config.input,
+                                                &mut draft.input,
                                                 String::new(),
                                                 "默认输入设备",
                                             );
                                             ui.selectable_value(
-                                                &mut self.config.input,
+                                                &mut draft.input,
                                                 "（不使用输入）".into(),
                                                 "（不使用输入）",
                                             );
@@ -2218,7 +2292,7 @@ impl App {
                                                 .filter(|d| !usb_audio::is_virtual(d))
                                             {
                                                 ui.selectable_value(
-                                                    &mut self.config.input,
+                                                    &mut draft.input,
                                                     d.clone(),
                                                     d,
                                                 );
@@ -2228,14 +2302,14 @@ impl App {
                                     ui.label("输出设备");
                                     ComboBox::from_id_salt("output_device")
                                         .width(340.0)
-                                        .selected_text(if self.config.output.is_empty() {
+                                        .selected_text(if draft.output.is_empty() {
                                             "默认输出设备"
                                         } else {
-                                            &self.config.output
+                                            &draft.output
                                         })
                                         .show_ui(ui, |ui| {
                                             ui.selectable_value(
-                                                &mut self.config.output,
+                                                &mut draft.output,
                                                 String::new(),
                                                 "默认输出设备",
                                             );
@@ -2245,7 +2319,7 @@ impl App {
                                                 .filter(|d| !usb_audio::is_virtual(d))
                                             {
                                                 ui.selectable_value(
-                                                    &mut self.config.output,
+                                                    &mut draft.output,
                                                     d.clone(),
                                                     d,
                                                 );
@@ -2255,25 +2329,25 @@ impl App {
                                 }
                                 ui.label("采样率");
                                 ComboBox::from_id_salt("rate")
-                                    .selected_text(format!("{} Hz", self.config.rate))
+                                    .selected_text(format!("{} Hz", draft.rate))
                                     .show_ui(ui, |ui| {
                                         for r in [44100, 48000, 96000] {
                                             ui.selectable_value(
-                                                &mut self.config.rate,
+                                                &mut draft.rate,
                                                 r,
                                                 format!("{r} Hz"),
                                             );
                                         }
                                     });
                                 ui.end_row();
-                                if self.config.backend == 1 {
+                                if draft.backend == 1 {
                                     ui.label("缓冲区");
                                     ComboBox::from_id_salt("buffer")
-                                        .selected_text(format!("{} 帧", self.config.buffer))
+                                        .selected_text(format!("{} 帧", draft.buffer))
                                         .show_ui(ui, |ui| {
                                             for b in [64, 128, 256, 512, 1024, 2048] {
                                                 ui.selectable_value(
-                                                    &mut self.config.buffer,
+                                                    &mut draft.buffer,
                                                     b,
                                                     format!("{b} 帧"),
                                                 );
@@ -2282,10 +2356,10 @@ impl App {
                                     ui.end_row();
                                 }
                             });
-                                    if self.config.backend == 0 {
+                                    if draft.backend == 0 {
                                         ui.add_space(8.0);
                                         ui.checkbox(
-                                            &mut self.config.loopback,
+                                            &mut draft.loopback,
                                             "启用系统声音回录（包含所选输出设备的全部声音）",
                                         );
                                         small(
@@ -2293,7 +2367,7 @@ impl App {
                                 "系统回录接回同一监听输出可能产生回声，请仅连接到虚拟直播总线。",
                             );
                                     } else {
-                                        self.config.loopback = false;
+                                        draft.loopback = false;
                                         small(
                                 ui,
                                 "ASIO 模式按所选声卡的通道与缓冲区能力启动，设备不匹配会显示错误。",
@@ -2305,7 +2379,7 @@ impl App {
                                     if button(ui, "刷新设备", false).clicked() {
                                         self.refresh();
                                     }
-                                    if self.config.backend == 1
+                                    if draft.backend == 1
                                         && ui.add(Button::new("声卡控制面板")).clicked()
                                     {
                                         if self.engine.is_some() || self.engine_busy || self.driver_tools.busy() {
@@ -2314,7 +2388,7 @@ impl App {
                                         } else if let Some(d) = self
                                             .asios
                                             .iter()
-                                            .find(|d| d.name == self.config.asio_name)
+                                            .find(|d| d.name == draft.asio_name)
                                         {
                                             match AsioPanel::open(d) {
                                                 Ok(()) => (),
@@ -2324,26 +2398,30 @@ impl App {
                                             self.notices.push("请先选择一个 ASIO 声卡驱动。");
                                         }
                                     }
-                                    if button(ui, "保存设置", true).clicked() {
-                                        self.dirty = true;
-                                        self.audio_sync_pending = true;
-                                        self.save();
-                                        if !self.dirty {
-                                            self.status = "设置已保存，下次启动引擎生效".into();
-                                        }
-                                    }
                                 });
+                            }
+                            if self.settings_tab <= 1 && draft != self.config {
+                                let label = if self.engine_wanted { "应用全部音频设置并重启引擎" } else { "保存音频设置" };
+                                apply = button(ui, label, true).clicked();
                             }
                         });
                     });
             });
         self.settings = open;
-        if self.config != previous_config {
+        if apply {
+            let old = std::mem::replace(&mut self.config, draft.clone());
             self.dirty = true;
-            self.queue_restart();
+            self.save();
+            if self.save_blocked || self.dirty {
+                self.config = old;
+            } else {
+                self.status = "音频设置已保存".into();
+                self.queue_restart();
+            }
         }
+        self.settings_draft = open.then_some(draft);
     }
-    fn windows_panel(&mut self, ui: &mut Ui) {
+    fn windows_panel(&mut self, ui: &mut Ui, enabled: &mut bool) {
         ui.add_space(8.0);
         ui.label(RichText::new("DAW：一个统一 ASIO 设备").strong());
         ui.label(if self.unified_asio {
@@ -2400,18 +2478,11 @@ impl App {
             ui,
             "通道组备注仅保存在本软件；Windows 设备名与 DAW 通道名不会随备注改变。",
         );
-        ui.add_enabled_ui(true, |ui| {
-            if ui
-                .checkbox(
-                    &mut self.config.virtual_devices,
-                    "启动引擎时连接已添加的虚拟设备",
-                )
-                .changed()
-            {
-                self.dirty = true;
-                self.audio_sync_pending = true;
-            }
-        });
+        ui.checkbox(enabled, "启动引擎时连接已添加的虚拟设备");
+        small(
+            ui,
+            "点击应用后生效。设备重新连接时，Windows 可能重新选择默认设备。",
+        );
         ui.label(&self.system_status);
         small(
             ui,
@@ -2550,7 +2621,7 @@ impl App {
         self.driver_tools.resume_audio = self.engine_wanted;
         self.driver_tools.pending_install = true;
         self.engine_wanted = false;
-        self.engine = None;
+        self.disarm();
         self.engine_busy = true;
         self.restart_at = None;
         self.engine_revision = self.engine_revision.wrapping_add(1);
@@ -2640,11 +2711,8 @@ impl App {
             let _ = send.send(process_capture::applications());
         });
     }
-    fn application_picker(&mut self, ctx: &Context) {
-        if !self.app_picker {
-            return;
-        }
-        if !ctx.input(|input| input.pointer.any_down()) {
+    fn poll_app_candidates(&mut self, ui: &Ui) {
+        if !ui.input(|input| input.pointer.any_down()) {
             let result = self
                 .app_scan
                 .as_ref()
@@ -2666,60 +2734,100 @@ impl App {
         if self.app_scan.is_none() && self.last_app_scan.elapsed() >= Duration::from_secs(2) {
             self.refresh_app_candidates();
         }
+    }
+    fn application_picker(&mut self, ctx: &Context) {
+        if !self.app_picker {
+            return;
+        }
         let mut open = true;
         let mut chosen = None;
-        let mut blocked = None;
-        widgets::application_picker_window(ctx)
-            .open(&mut open)
-            .show(ctx, |ui| {
-                ui_shell::intro(ui, "应用声音", "将正在运行的应用添加为独立的立体声来源。");
-                if widgets::search_with_refresh(ui, &mut self.app_filter, "搜索中文应用名或进程路径", self.app_scan.is_some()) {
-                    self.refresh_app_candidates();
-                }
-                if self.engine.is_some() {
-                    ui.label(
-                        RichText::new("添加或移除应用会自动更新音频布局，声音将短暂中断。")
-                            .color(COLORS[3]),
+        Tool::Applications.show(ctx, &mut open, |ui| {
+            self.poll_app_candidates(ui);
+            ui_shell::intro(ui, "应用声音", "将正在运行的应用添加为独立的立体声来源。");
+            if widgets::search_with_refresh(
+                ui,
+                &mut self.app_filter,
+                "搜索中文应用名或进程路径",
+                self.app_scan.is_some(),
+            ) {
+                self.refresh_app_candidates();
+            }
+            if self.engine.is_some() {
+                ui.label(
+                    RichText::new("添加或移除应用会自动更新音频布局，声音将短暂中断。")
+                        .color(COLORS[3]),
+                );
+            }
+            small(ui, "已添加的应用可在输入来源中找到；L/R 可分别接线。");
+            ui.add(
+                Label::new(
+                    RichText::new(&self.app_audio_status)
+                        .size(11.0)
+                        .color(MUTED),
+                )
+                .truncate(),
+            )
+            .on_hover_text(&self.app_audio_status);
+            ui.separator();
+            let filter = self.app_filter.to_lowercase();
+            ScrollArea::vertical().show(ui, |ui| {
+                for target in &self.app_candidates {
+                    if !target.exe.to_lowercase().contains(&filter)
+                        && !target.label().to_lowercase().contains(&filter)
+                    {
+                        continue;
+                    }
+                    let added = self
+                        .graph
+                        .applications
+                        .iter()
+                        .any(|a| a.exe.eq_ignore_ascii_case(&target.exe));
+                    let state = if target.speaking {
+                        "   ● 正在发声"
+                    } else if target.audio_active {
+                        "   音频会话"
+                    } else {
+                        ""
+                    };
+                    let label = format!(
+                        "{}{}{}",
+                        target.label(),
+                        state,
+                        if added { "   已添加" } else { "" }
                     );
-                }
-                small(ui, "选择正在运行的应用；L/R 放在同一个通道组中，可分别接线。");
-                ui.add(Label::new(RichText::new(&self.app_audio_status).size(11.0).color(MUTED)).truncate()).on_hover_text(&self.app_audio_status);
-                ui.separator();
-                let filter = self.app_filter.to_lowercase();
-                ScrollArea::vertical().max_height(ui.available_height().min(330.0)).show(ui, |ui| {
-                    for target in &self.app_candidates {
-                        if !target.exe.to_lowercase().contains(&filter) && !target.label().to_lowercase().contains(&filter) {
-                            continue;
+                    if widgets::sized_text_button(
+                        ui,
+                        label,
+                        added || target.speaking,
+                        if target.speaking {
+                            COLORS[0]
+                        } else {
+                            COLORS[1]
+                        },
+                        vec2(ui.available_width(), 48.0),
+                    )
+                    .on_hover_text(format!(
+                        "{}\n进程：{} · PID {}\n{}",
+                        target.label(),
+                        target.exe,
+                        target.pid,
+                        if target.speaking {
+                            "Windows 音频会话检测到非零信号"
+                        } else if target.audio_active {
+                            "音频会话活动，但本次未检测到信号"
+                        } else {
+                            "本次未检测到活动音频会话；独占 ASIO 等声音可能无法由 Windows 会话检测"
                         }
-                        let added = self
-                            .graph
-                            .applications
-                            .iter()
-                            .any(|a| a.exe.eq_ignore_ascii_case(&target.exe));
-                        let state = if target.speaking { "   ● 正在发声" } else if target.audio_active { "   音频会话" } else { "" };
-                        let label = format!("{}{}{}", target.label(), state, if added { "   已添加" } else { "" });
-                        if widgets::sized_text_button(
-                            ui,
-                            label,
-                            added || target.speaking,
-                            if target.speaking { COLORS[0] } else { COLORS[1] },
-                            vec2(ui.available_width(), 48.0),
-                        )
-                        .on_hover_text(format!("{}\n进程：{} · PID {}\n{}", target.label(), target.exe, target.pid, if target.speaking { "Windows 音频会话检测到非零信号" } else if target.audio_active { "音频会话活动，但本次未检测到信号" } else { "本次未检测到活动音频会话；独占 ASIO 等声音可能无法由 Windows 会话检测" }))
-                        .clicked()
-                        {
-                            if added {
-                                blocked = Some("这个应用已经添加，可在输入来源中找到它。");
-                            } else {
-                                chosen = Some(target.clone());
-                            }
+                    ))
+                    .clicked()
+                    {
+                        if !added {
+                            chosen = Some(target.clone());
                         }
                     }
-                });
+                }
             });
-        if let Some(message) = blocked {
-            self.notices.push(message);
-        }
+        });
         self.app_picker = open;
         if let Some(target) = chosen {
             match self.graph.add_application(target) {
@@ -2877,6 +2985,38 @@ impl App {
     }
 
     fn dialogs(&mut self, ctx: &Context) {
+        if let Some(index) = self.scene_request {
+            let mut open = true;
+            ui_shell::dialog("当前场景有未保存的修改")
+                .open(&mut open)
+                .collapsible(false)
+                .show(ctx, |ui| {
+                    ui.label("切换后会替换当前接线、音量与备注。");
+                    ui.horizontal(|ui| {
+                        if button(ui, "保存并切换", true).clicked() {
+                            let old = self.scenes[self.scene].graph.clone();
+                            self.scenes[self.scene].graph = self.graph.clone();
+                            self.save();
+                            if self.dirty || self.save_blocked {
+                                self.scenes[self.scene].graph = old;
+                            } else {
+                                self.scene_request = None;
+                                self.switch_scene(index);
+                            }
+                        }
+                        if button(ui, "放弃并切换", false).clicked() {
+                            self.scene_request = None;
+                            self.switch_scene(index);
+                        }
+                        if button(ui, "取消", false).clicked() {
+                            self.scene_request = None;
+                        }
+                    });
+                });
+            if !open {
+                self.scene_request = None;
+            }
+        }
         if let Some((i, o)) = self.route {
             let mut open = true;
             let mut removed = false;
@@ -2975,6 +3115,16 @@ impl App {
             if !open {
                 self.rename = None;
             }
+        }
+        self.rename_dialog(ctx, false);
+    }
+    fn rename_dialog(&mut self, ctx: &Context, in_manager: bool) {
+        if !self
+            .card_rename
+            .as_ref()
+            .is_some_and(|r| r.in_manager == in_manager)
+        {
+            return;
         }
         if let Some(mut rename) = self.card_rename.take() {
             let mut open = true;
@@ -3166,6 +3316,19 @@ impl eframe::App for App {
         if self.about.show(ctx) {
             self.route_check_open = true;
         }
+        if std::mem::take(&mut self.about.diagnostics) {
+            Tool::Diagnostics.focus(ctx);
+            self.diagnostics.open();
+        }
+        if self.diagnostics.show(
+            ctx,
+            self.engine.as_ref().map(|e| e.processor.as_ref()),
+            &self.levels,
+            &mut self.graph,
+        ) {
+            self.audio_sync_pending = true;
+            self.dirty = true;
+        }
         self.application_picker(ctx);
         self.dialogs(ctx);
         self.route_check_window(ctx);
@@ -3225,7 +3388,7 @@ impl eframe::App for App {
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
         usb_audio::log("Runtime: graceful shutdown");
         self.mcp_server = None;
-        self.engine = None;
+        self.disarm();
         self.engine_controller
             .stop(self.engine_revision.wrapping_add(1));
         if self.screenshot.is_none() {
@@ -3243,7 +3406,8 @@ fn main() -> eframe::Result {
     let automatic = args.iter().any(|arg| arg == "--asio-managed");
     if screenshot.is_none() {
         usb_audio::log(&format!(
-            "Runtime R2.4.3 startup: pid={}, asio_managed={automatic}",
+            "Runtime R{} startup: pid={}, asio_managed={automatic}",
+            env!("CARGO_PKG_VERSION"),
             std::process::id()
         ));
     }
@@ -3357,6 +3521,7 @@ fn main() -> eframe::Result {
                 app.runtime = Some(runtime);
             }
             if app.screenshot.is_some() {
+                cc.egui_ctx.set_embed_viewports(true);
                 cc.egui_ctx
                     .send_viewport_cmd(ViewportCommand::Maximized(false));
                 cc.egui_ctx

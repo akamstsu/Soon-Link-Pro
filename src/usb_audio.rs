@@ -149,7 +149,7 @@ pub struct Transport {
     status: Arc<Mutex<String>>,
 }
 impl Transport {
-    pub fn start(p: Arc<Processor>, buffer: usize) -> Result<Self, String> {
+    pub fn start(p: Arc<Processor>, buffer: usize, identity_rate: u32) -> Result<Self, String> {
         let exe = usbip_exe::find()
             .filter(|x| x.is_file())
             .ok_or_else(driver_status)?;
@@ -165,7 +165,7 @@ impl Transport {
                 for bus in 0..p.virtual_buses {
                     let cfg=Uac2Config {vendor_id:0x1209,product_id:0x0001,bcd_device:0x0100,
                         manufacturer:"Soon Link Pro".into(), product:name(bus),
-                        serial:format!("soon-link-pro-v1-{}-{}",bus+1,p.rate), sample_rate:p.rate,
+                        serial:format!("soon-link-pro-v1-{}-{}",bus+1,identity_rate), sample_rate:p.rate,
                         playback_channels:2,capture_channels:2,
                         playback_name:Some(endpoint_name(&name(bus), bus, true)),
                         capture_name:Some(endpoint_name(&name(bus), bus, false)),capture_connector:false,
@@ -173,17 +173,39 @@ impl Transport {
                     let streams=Arc::new(Streams{processor:p.clone(),bus,reader:Mutex::new(Reader::new(p.rate,buffer))});
                     server.add(&format!("1-{}",bus+1),Arc::new(Uac2Device::new(cfg,streams)?));
                 }
-                for bus in 0..p.virtual_buses {
-                    if signal.load(Ordering::Acquire) { return Ok(()); }
-                    *report.lock().unwrap()=format!("正在连接 Windows 设备 {}/{}…",bus+1,p.virtual_buses);
-                    let port=usbip_exe::attach(&exe,server.port(),&format!("1-{}",bus+1))?;
-                    ports.push(port);
-                    log(&format!("{} attached on USB/IP port {}",name(bus),port));
-                }
-                p.system_driver_active.store(true,Ordering::Release);
-                *report.lock().unwrap()=format!("{} 组 USB 设备已连接 · 通道组备注仅保存在本软件",p.virtual_buses);
+                let mut pending: Vec<_> = (0..p.virtual_buses).collect();
+                let mut delay = 5;
                 while !signal.load(Ordering::Acquire) {
-                    thread::park_timeout(Duration::from_millis(100));
+                    if pending.is_empty() {
+                        thread::park_timeout(Duration::from_secs(1));
+                        continue;
+                    }
+                    pending.retain(|&bus| {
+                        if signal.load(Ordering::Acquire) { return true; }
+                        *report.lock().unwrap()=format!("已连接 {} 组，正在连接 Virtual {}",ports.len(),bus+1);
+                        match usbip_exe::attach(&exe,server.port(),&format!("1-{}",bus+1)) {
+                            Ok(port) => {
+                                ports.push(port);
+                                p.system_driver_active.store(true,Ordering::Release);
+                                log(&format!("{} attached on USB/IP port {}",name(bus),port));
+                                false
+                            }
+                            Err(error) => {
+                                log(&format!("{} attach failed: {error}",name(bus)));
+                                true
+                            }
+                        }
+                    });
+                    let mut text = format!("Windows 虚拟设备已连接 {}/{} 组",ports.len(),p.virtual_buses);
+                    if !pending.is_empty() {
+                        let ids = pending.iter().map(|b| (b+1).to_string()).collect::<Vec<_>>().join("、");
+                        text.push_str(&format!(" · 第 {ids} 组失败，{delay} 秒后重试"));
+                    }
+                    *report.lock().unwrap()=text;
+                    if !pending.is_empty() && !signal.load(Ordering::Acquire) {
+                        thread::park_timeout(Duration::from_secs(delay));
+                        delay = (delay * 2).min(60);
+                    }
                 }
                 // Detach only our own ports while the local server is still alive.
                 for bus in 0..p.virtual_buses {

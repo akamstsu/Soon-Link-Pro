@@ -86,7 +86,8 @@ unsafe extern "system" fn release(d: *mut Driver) -> u32 {
 }
 unsafe extern "system" fn init(d: *mut Driver, _: *mut c_void) -> i32 {
     lifecycle_log(&format!(
-        "ASIO R2.4.3 init: host_pid={}",
+        "ASIO R{} init: host_pid={}",
+        env!("CARGO_PKG_VERSION"),
         GetCurrentProcessId()
     ));
     let started = std::time::Instant::now();

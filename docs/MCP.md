@@ -10,6 +10,8 @@ Soon Link Pro 提供本机 MCP 服务，让支持 stdio MCP 的 Agent 查看当�
 3. 让客户端重新加载 MCP 服务，应能看到 `get_routing_state`、`patch_routing` 两个工具。
 4. 软件必须保持运行；收进托盘仍可控制。关闭开关即停止后续读取与修改，已有接线保留。
 
+`get_routing_state` 中的 `windows_only_buses_zero_based` 和 `matrix_only_outputs_zero_based` 分别列出仅接收 Windows 的虚拟总线和排除 DAW 直出的物理输出，从 0 开始编号。这两个列表只读，由用户在音量诊断窗口调整。
+
 默认安装路径的配置示例；安装在其他目录时，以设置里复制的实际路径为准：
 
 ```json

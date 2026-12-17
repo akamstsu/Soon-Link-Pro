@@ -78,6 +78,8 @@ pub fn state(
     })).collect::<Vec<_>>();
     json!({"revision":revision(graph,all_muted),"engine_running":running,"engine_busy":busy,
         "hardware_available":hardware_available,"all_muted":all_muted,
+        "windows_only_buses_zero_based":graph.windows_only,
+        "matrix_only_outputs_zero_based":graph.matrix_only,
         "inputs":channels(true),"outputs":channels(false),"routes":routes,
         "omitted_route_defaults":{"on":false,"fader":1.0,"mute":false},
         "fader_scale":"0 = silence; positions above 0 map to -40..0 dB. Hidden channels may carry audio."})

@@ -19,6 +19,7 @@ fn components() -> &'static [Component] {
 }
 #[derive(Default)]
 pub struct About {
+    pub diagnostics: bool,
     pub open: bool,
     pub updates: crate::app_updates::Updates,
     tab: usize,
@@ -50,7 +51,7 @@ impl About {
         }
         let mut open = self.open;
         let mut check_route = false;
-        crate::ui_shell::dialog("关于与帮助 · Soon Link Pro").open(&mut open).default_width(690.0).collapsible(false).show(ctx, |ui| {
+        crate::tool_window::Tool::Help.show(ctx, &mut open, |ui| {
             crate::ui_shell::intro(ui, "Soon Link Pro", concat!("R", env!("CARGO_PKG_VERSION"), " · Windows 音频路由工作台"));
             ui.horizontal(|ui| {
                 for (index, (icon, label)) in [(crate::widgets::Icon::Info, "关于"), (crate::widgets::Icon::Help, "使用指南"), (crate::widgets::Icon::More, "开源组件与版权")].iter().enumerate() {
@@ -59,6 +60,7 @@ impl About {
             });
             ui.add_space(12.0);
             if self.tab == 0 {
+                ScrollArea::vertical().id_salt("about_overview").show(ui, |ui| {
                 self.updates.show(ui);
                 ui.add_space(10.0);
                 crate::ui_shell::section().show(ui, |ui| {
@@ -88,12 +90,16 @@ impl About {
                     if crate::widgets::action(ui, crate::widgets::Icon::Help, "查看使用指南", false).clicked() { self.tab = 1; }
                     if crate::widgets::text_button(ui, "查看开源组件与完整许可", false).clicked() { self.tab = 2; }
                 });
+                });
             } else if self.tab == 1 {
-                check_route = crate::widgets::action(ui, crate::widgets::Icon::Help, "没声音？", false)
-                    .on_hover_text("检查指定输入到输出的接线、静音和设备状态")
-                    .clicked();
+                ui.horizontal(|ui| {
+                    check_route = crate::widgets::action(ui, crate::widgets::Icon::Help, "没声音？", false)
+                        .on_hover_text("检查指定输入到输出的接线、静音和设备状态")
+                        .clicked();
+                    self.diagnostics = crate::widgets::text_button(ui, "音量与叠加诊断", false).clicked();
+                });
                 ui.add_space(8.0);
-                ScrollArea::vertical().id_salt("help_content").max_height((ctx.screen_rect().height()-300.0).clamp(160.0, 460.0)).show(ui, |ui| {
+                ScrollArea::vertical().id_salt("help_content").show(ui, |ui| {
                     for (title, body) in [
                         ("01  按需要添加", "默认提供一组虚拟输入／输出，并显示全部硬件通道。添加应用时，Windows 会话中正在发声的程序优先，应用名称优先使用程序自带中文说明，可搜索名称或路径；检测在后台进行。通过通道管理，按实际设备名称显示需要的硬件输入和输出。隐藏不会删除接线，也不会静音。"),
                         ("02  接线与取消选中", "同一设备的 L/R 放在一个通道组内，每行保留独立端口。点选或拖动左侧输入端口，再连接右侧目标端口，可交叉、混音或一对多。点击空白处或按 Esc 取消待接线选中；已有接线保留。点击连线中心可调整或移除连接。"),
@@ -119,7 +125,7 @@ impl About {
                 ui.label(format!("{} 项运行、构建依赖及随包组件；点击查看完整版权和许可证。", entries.len()));
                 crate::widgets::search(ui, &mut self.filter, "搜索组件或许可证", f32::INFINITY);
                 let needle = self.filter.to_lowercase();
-                ScrollArea::vertical().id_salt("third_party_list").max_height((ctx.screen_rect().height() - 340.0).clamp(160.0, 410.0)).show(ui, |ui| {
+                ScrollArea::vertical().id_salt("third_party_list").max_height((ui.available_height() - 48.0).max(100.0)).show(ui, |ui| {
                     for (index, component) in entries.iter().enumerate().filter(|(_, c)| needle.is_empty() || format!("{} {}", c.name, c.license).to_lowercase().contains(&needle)) {
                         ui.horizontal_wrapped(|ui| {
                             if crate::widgets::text_button(ui, format!("{}  {}", component.name, component.version), self.selected == Some(index)).clicked() { self.selected = Some(index); }
@@ -129,11 +135,16 @@ impl About {
                 });
                 ui.label(RichText::new("完整清单、上游来源及许可文本也随包保存在 licenses / THIRD_PARTY_NOTICES.md。").size(11.0));
             }
+            self.license_dialog(ui.ctx());
         });
         self.open = open && !check_route;
-        if check_route {
+        if !self.open {
             self.selected = None;
         }
+        check_route
+    }
+
+    fn license_dialog(&mut self, ctx: &Context) {
         if let Some(index) = self.selected {
             let component = &components()[index];
             let mut license_open = true;
@@ -166,6 +177,5 @@ impl About {
                 self.selected = None;
             }
         }
-        check_route
     }
 }

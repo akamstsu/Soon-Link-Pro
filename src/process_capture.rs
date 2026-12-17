@@ -39,7 +39,7 @@ const ACTIVATION_TIMEOUT: Duration = Duration::from_secs(4);
 const PROCESS_RETRY: Duration = Duration::from_secs(2);
 const CAPTURE_RETRY: Duration = Duration::from_secs(5);
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Target {
     pub pid: u32,
     pub exe: String,
