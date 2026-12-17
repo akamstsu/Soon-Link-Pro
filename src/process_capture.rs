@@ -1,5 +1,5 @@
 #![allow(non_snake_case)]
-use crate::audio::Processor;
+use crate::audio::AppInput;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -565,7 +565,6 @@ impl CaptureState {
 pub type SharedCaptureState = Arc<Mutex<CaptureState>>;
 
 pub struct ProcessCapture {
-    pub state: SharedCaptureState,
     worker: Option<CaptureThread>,
 }
 struct CaptureThread {
@@ -593,8 +592,8 @@ impl Drop for CaptureThread {
     }
 }
 impl ProcessCapture {
-    pub fn start(target: &Target, processor: Arc<Processor>, slot: usize) -> Self {
-        let state = Arc::new(Mutex::new(CaptureState::Connecting));
+    pub fn start(target: &Target, processor: Arc<AppInput>, slot: usize) -> Self {
+        let state = processor.state.clone();
         let worker = match CaptureThread::spawn(target.clone(), processor, slot, state.clone()) {
             Ok(worker) => Some(worker),
             Err(error) => {
@@ -602,7 +601,7 @@ impl ProcessCapture {
                 None
             }
         };
-        Self { state, worker }
+        Self { worker }
     }
     pub fn request_stop(&self) {
         if let Some(worker) = &self.worker {
@@ -613,11 +612,11 @@ impl ProcessCapture {
 impl CaptureThread {
     fn spawn(
         target: Target,
-        processor: Arc<Processor>,
+        processor: Arc<AppInput>,
         slot: usize,
         state: SharedCaptureState,
     ) -> Result<Self, String> {
-        if slot >= processor.applications.len() {
+        if slot >= MAX_APPLICATIONS {
             return Err("无效的应用采集通道".into());
         }
         let event = Arc::new(OwnedHandle(
@@ -809,8 +808,8 @@ unsafe fn initialize_process(
 unsafe fn worker(
     pid: u32,
     process: &OwnedHandle,
-    processor: &Processor,
-    slot: usize,
+    processor: &AppInput,
+    _slot: usize,
     stop: &AtomicBool,
     event: &OwnedHandle,
     ready: &mut dyn FnMut(),
@@ -868,13 +867,15 @@ unsafe fn worker(
             };
             let silent =
                 packet_kind(data, frames, flags).map_err(str::to_string)? == PacketKind::Silent;
-            processor.applications[slot].push_frames((0..frames as usize).map(|frame| {
-                if silent {
-                    [0.0; 2]
-                } else {
-                    packet_sample(data, frame, pcm)
-                }
-            }));
+            processor
+                .queue
+                .push_frames((0..frames as usize).map(|frame| {
+                    if silent {
+                        [0.0; 2]
+                    } else {
+                        packet_sample(data, frame, pcm)
+                    }
+                }));
             lease.release()?;
         }
     }

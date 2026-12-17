@@ -375,10 +375,15 @@ unsafe fn add_icon(hwnd: HWND, icon: HICON) -> bool {
     Shell_NotifyIconW(NIM_SETVERSION, &data);
     true
 }
+pub static DEVICES_CHANGED: AtomicBool = AtomicBool::new(false);
 unsafe extern "system" fn tray_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrayState;
     if !state.is_null() {
         let state = &*state;
+        if message == WM_DEVICECHANGE {
+            DEVICES_CHANGED.store(true, Ordering::Release);
+            state.ctx.request_repaint();
+        }
         if message == state.taskbar_created {
             add_icon(hwnd, state.icon);
             return 0;

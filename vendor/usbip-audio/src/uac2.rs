@@ -154,6 +154,9 @@ struct State {
     playback_end: Option<(u64, u64)>,
 }
 
+// ISO completions are serialized per connection. Keep the PCM scratch local
+// to that worker; distinct devices and transfers never share writable samples.
+thread_local! {static PCM:std::cell::RefCell<Vec<i32>>=const {std::cell::RefCell::new(Vec::new())};}
 pub struct Uac2Device<S: Uac2Streams> {
     config: Uac2Config,
     streams: S,
@@ -629,35 +632,37 @@ impl<S: Uac2Streams> UsbDevice for Uac2Device<S> {
             self.config.min_frames_per_microframe(),
             self.config.max_frames_per_microframe(),
         );
-        let mut samples = Vec::with_capacity(packets.len() * max * channels);
-        for packet in packets {
-            // a short packet is padded with silence, so positions stay continuous
-            let (whole, _) = packet.as_chunks::<SUBSLOT_BYTES>();
-            let count = whole.len().min(max * channels) / channels * channels;
-            samples.extend(whole[..count].iter().map(|b| i32::from_le_bytes(*b)));
-            samples.resize(
-                samples.len() + min.saturating_sub(count / channels) * channels,
-                0,
-            );
-        }
-        let by_clock = frame_at(timing.start_ns, self.config.sample_rate);
-        let end_ns = timing.start_ns + packets.len() as u64 * timing.packet_ns;
-        let start = {
-            let mut state = self.state.lock().unwrap();
-            let start = match state.playback_end {
-                Some((ns, frame))
-                    if ns == timing.start_ns
-                        && frame.abs_diff(by_clock) <= PLAYBACK_DRIFT_FRAMES =>
-                {
-                    frame
-                }
-                _ => by_clock,
+        PCM.with(|buf| {
+            let mut samples = buf.borrow_mut();
+            samples.clear();
+            samples.reserve(packets.len() * max * channels);
+            for packet in packets {
+                // a short packet is padded with silence, so positions stay continuous
+                let (whole, _) = packet.as_chunks::<SUBSLOT_BYTES>();
+                let count = whole.len().min(max * channels) / channels * channels;
+                samples.extend(whole[..count].iter().map(|b| i32::from_le_bytes(*b)));
+                let padded = samples.len() + min.saturating_sub(count / channels) * channels;
+                samples.resize(padded, 0);
+            }
+            let by_clock = frame_at(timing.start_ns, self.config.sample_rate);
+            let end_ns = timing.start_ns + packets.len() as u64 * timing.packet_ns;
+            let start = {
+                let mut state = self.state.lock().unwrap();
+                let start = match state.playback_end {
+                    Some((ns, frame))
+                        if ns == timing.start_ns
+                            && frame.abs_diff(by_clock) <= PLAYBACK_DRIFT_FRAMES =>
+                    {
+                        frame
+                    }
+                    _ => by_clock,
+                };
+                state.playback_end = Some((end_ns, start + (samples.len() / channels) as u64));
+                start
             };
-            state.playback_end = Some((end_ns, start + (samples.len() / channels) as u64));
-            start
-        };
-        apply_volume(&self.playback_volume_db, &mut samples);
-        self.streams.playback(start, &samples);
+            apply_volume(&self.playback_volume_db, &mut samples);
+            self.streams.playback(start, &samples);
+        });
     }
 
     fn iso_in(
@@ -673,25 +678,29 @@ impl<S: Uac2Streams> UsbDevice for Uac2Device<S> {
         let channels = self.config.capture_channels as usize;
         let rate = self.config.sample_rate;
         let start = frame_at(timing.start_ns, rate);
-        let frames: Vec<usize> = microframe_frames(timing.start_ns, capacity.len(), rate).collect();
-        let mut samples = vec![0i32; frames.iter().sum::<usize>() * channels];
-        self.streams.capture(start, &mut samples);
-        apply_volume(&self.capture_volume_db, &mut samples);
-        let mut packets = samples.as_slice();
-        capacity
-            .iter()
-            .zip(frames)
-            .map(|(&capacity, frames)| {
-                let (packet, rest) = packets.split_at(frames * channels);
-                packets = rest;
-                let len = (frames * channels * SUBSLOT_BYTES)
-                    .min(capacity / (channels * SUBSLOT_BYTES) * channels * SUBSLOT_BYTES);
-                for sample in &packet[..len / SUBSLOT_BYTES] {
-                    data.extend_from_slice(&sample.to_le_bytes());
-                }
-                len
-            })
-            .collect()
+        let frames = || microframe_frames(timing.start_ns, capacity.len(), rate);
+        PCM.with(|buf| {
+            let mut samples = buf.borrow_mut();
+            samples.clear();
+            samples.resize(frames().sum::<usize>() * channels, 0);
+            self.streams.capture(start, &mut samples);
+            apply_volume(&self.capture_volume_db, &mut samples);
+            let mut packets = samples.as_slice();
+            capacity
+                .iter()
+                .zip(frames())
+                .map(|(&capacity, frames)| {
+                    let (packet, rest) = packets.split_at(frames * channels);
+                    packets = rest;
+                    let len = (frames * channels * SUBSLOT_BYTES)
+                        .min(capacity / (channels * SUBSLOT_BYTES) * channels * SUBSLOT_BYTES);
+                    for sample in &packet[..len / SUBSLOT_BYTES] {
+                        data.extend_from_slice(&sample.to_le_bytes());
+                    }
+                    len
+                })
+                .collect()
+        })
     }
 }
 

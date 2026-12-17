@@ -152,7 +152,103 @@ fn matrix_edit_cancels_only_the_pending_toggle_for_its_cell() {
     assert!(!pending.opens_editor(&first, 1, 4, 1.2, false));
 }
 
+struct RouteEdit {
+    pair: RoutePair,
+    before: audio::Route,
+    after: audio::Route,
+}
+#[derive(Default)]
+struct History {
+    undo: Vec<RouteEdit>,
+    redo: Vec<RouteEdit>,
+    active: Option<std::collections::BTreeSet<(usize, usize)>>,
+}
+impl History {
+    fn update(&mut self, g: &Graph, i: usize, o: usize) {
+        if let Some(a) = &mut self.active {
+            if g.routes[i][o].on {
+                a.insert((i, o));
+            } else {
+                a.remove(&(i, o));
+            }
+        }
+    }
+    fn record(&mut self, g: &Graph, i: usize, o: usize, before: audio::Route, drag: bool) {
+        let after = g.routes[i][o];
+        if before == after {
+            return;
+        }
+        self.update(g, i, o);
+        self.redo.clear();
+        let pair = RoutePair::new(g, i, o);
+        if drag {
+            if let Some(e) = self.undo.last_mut().filter(|e| {
+                e.pair == pair
+                    && e.after == before
+                    && e.before.on == after.on
+                    && e.before.mute == after.mute
+            }) {
+                e.after = after;
+                return;
+            }
+        }
+        if self.undo.len() >= 100 {
+            self.undo.remove(0);
+        }
+        self.undo.push(RouteEdit {
+            pair,
+            before,
+            after,
+        });
+    }
+    fn restore(&mut self, g: &mut Graph, redo: bool) -> bool {
+        let Some(e) = (if redo { &mut self.redo } else { &mut self.undo }).pop() else {
+            return false;
+        };
+        let Some((i, o)) = e.pair.indices(g) else {
+            return false;
+        };
+        if g.routes[i][o] != if redo { e.before } else { e.after } {
+            return false;
+        }
+        g.routes[i][o] = if redo { e.after } else { e.before };
+        self.update(g, i, o);
+        (if redo { &mut self.undo } else { &mut self.redo }).push(e);
+        true
+    }
+    fn active(&mut self, g: &Graph) -> &std::collections::BTreeSet<(usize, usize)> {
+        self.active.get_or_insert_with(|| {
+            g.routes
+                .iter()
+                .enumerate()
+                .flat_map(|(i, row)| {
+                    row.iter()
+                        .enumerate()
+                        .filter_map(move |(o, r)| r.on.then_some((i, o)))
+                })
+                .collect()
+        })
+    }
+}
+#[test]
+fn history_and_sparse_plan_keep_unrelated_routes() {
+    let mut g = Graph::new(2, 2);
+    let mut h = History::default();
+    g.routes[1][1].on = true;
+    h.active(&g);
+    let before = g.routes[0][0];
+    g.routes[0][0].on = true;
+    h.record(&g, 0, 0, before, false);
+    assert!(h.restore(&mut g, false));
+    assert!(!g.routes[0][0].on && g.routes[1][1].on);
+    assert_eq!(h.active(&g).len(), 1);
+    assert!(h.restore(&mut g, true));
+    assert_eq!(h.active(&g).len(), 2);
+}
 struct App {
+    locked: bool,
+    history: History,
+    writer: Option<std::thread::JoinHandle<std::io::Result<()>>>,
     mcp_server: Option<soon_link_pro::mcp_transport::LocalServer>,
     mcp_enabled: bool,
     mcp_status: String,
@@ -171,12 +267,18 @@ struct App {
     engine_controller: engine_control::Controller,
     engine_revision: u64,
     last_recovery: Option<Instant>,
+    started_at: Instant,
+    next_status: Instant,
+    probing: bool,
     settings_draft: Option<Config>,
     diagnostics: diagnostics::Report,
     scene_request: Option<usize>,
     save_blocked: bool,
     engine_wanted: bool,
     engine_busy: bool,
+    retry: Option<Instant>,
+    recovering: bool,
+    refresh_after: Option<Instant>,
     restart_at: Option<Instant>,
     card_action: Option<CardAction>,
     inputs: Vec<String>,
@@ -331,11 +433,14 @@ impl App {
             .as_ref()
             .and_then(|s| s["mcp_enabled"].as_bool())
             .unwrap_or(false);
-        let (inputs, outputs) = audio::wasapi_devices();
+        let (inputs, outputs) = (Vec::new(), Vec::new());
         let asios = asio::devices();
         ui_shell::apply_system_corners(cc);
         let automatic_audio = screenshot.is_none() && !save_blocked;
         let mut app = Self {
+            locked: false,
+            writer: None,
+            history: History::default(),
             mcp_server: None,
             mcp_enabled,
             mcp_status: String::new(),
@@ -354,12 +459,18 @@ impl App {
             engine_controller: engine_control::Controller::new(),
             engine_revision: 0,
             last_recovery: None,
+            started_at: Instant::now(),
+            next_status: Instant::now(),
+            probing: false,
             settings_draft: None,
             diagnostics: diagnostics::Report::default(),
             scene_request: None,
             save_blocked,
             engine_wanted: automatic_audio,
             engine_busy: automatic_audio,
+            retry: None,
+            recovering: false,
+            refresh_after: None,
             restart_at: automatic_audio.then(Instant::now),
             card_action: None,
             inputs,
@@ -401,6 +512,9 @@ impl App {
             motion_enabled,
             low_power_animation,
         };
+        if app.screenshot.is_none() {
+            app.queue_device_refresh();
+        }
         if automatic_audio && mcp_enabled {
             app.start_mcp(&cc.egui_ctx);
         }
@@ -419,6 +533,48 @@ impl App {
             }
         }
     }
+    fn cancel_edits(&mut self) {
+        self.matrix_click = None;
+        self.selected = None;
+        self.route = None;
+        self.card_action = None;
+        self.scene_request = None;
+        self.card_rename = None;
+        self.rename = None;
+        self.app_picker = false;
+        self.channel_manager = false;
+    }
+    fn hotkeys(&mut self, ctx: &Context) {
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::L)) {
+            self.locked = !self.locked;
+            self.cancel_edits();
+        }
+        if self.locked {
+            return;
+        }
+        let redo = ctx.input_mut(|i| {
+            i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Z)
+                || i.consume_key(Modifiers::CTRL, Key::Y)
+        });
+        if redo || ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Z)) {
+            if self.matrix_click.take().is_some() {
+                return;
+            }
+            if self.history.restore(&mut self.graph, redo) {
+                self.dirty = true;
+                self.audio_sync_pending = true;
+                self.status = if redo {
+                    "已重做接线"
+                } else {
+                    "已撤销接线"
+                }
+                .into();
+            }
+        }
+    }
     fn poll_mcp(&mut self) {
         if let Some(mut server) = self.mcp_server.take() {
             server.poll(|name, arguments| match name {
@@ -433,9 +589,16 @@ impl App {
                     ))
                 }
                 "patch_routing" => {
+                    if self.locked
+                        && arguments.get("dry_run").and_then(|v| v.as_bool()) != Some(true)
+                    {
+                        return Err("直播锁定中，请先解锁工作台".into());
+                    }
                     let (result, changed) =
                         mcp::patch(&mut self.graph, &mut self.panic, arguments)?;
                     if changed {
+                        self.history = History::default();
+                        self.matrix_click = None;
                         self.dirty = true;
                         self.audio_sync_pending = true;
                         self.status = "Agent 已更新跳线／音量／静音".into();
@@ -494,7 +657,29 @@ impl App {
             "接线、音量和通道静音沿用自动保存；全部静音与界面一致，仅在本次运行有效。",
         );
     }
+    fn finish_write(&mut self, wait: bool) {
+        if !wait && !self.writer.as_ref().is_some_and(|j| j.is_finished()) {
+            return;
+        }
+        if let Some(worker) = self.writer.take() {
+            if let Err(e) = worker
+                .join()
+                .unwrap_or_else(|_| Err(std::io::Error::other("保存线程异常退出")))
+            {
+                self.dirty = true;
+                self.status = format!("保存失败：{e}");
+            }
+        }
+    }
     fn save(&mut self) {
+        self.persist(true);
+    }
+    fn persist(&mut self, wait: bool) {
+        self.finish_write(wait);
+        if self.writer.is_some() {
+            return;
+        }
+
         self.last_save = Instant::now();
         if self.save_blocked {
             self.status = "配置读取失败，已禁止覆盖。请恢复设置文件后重启。".into();
@@ -510,13 +695,19 @@ impl App {
             low_power_animation: self.low_power_animation,
             mcp_enabled: self.mcp_enabled,
         };
-        if let Ok(bytes) = serde_json::to_vec_pretty(&saved) {
-            let p = data_path();
-            match settings_store::write(&p, &bytes) {
-                Ok(()) => {
-                    self.dirty = false;
-                    self.last_save = Instant::now();
-                }
+        let path = data_path();
+        self.dirty = false;
+        if wait {
+            if let Err(e) = settings_store::persist(&path, &saved) {
+                self.dirty = true;
+                self.status = format!("保存失败：{e}");
+            }
+        } else {
+            match std::thread::Builder::new()
+                .name("settings-save".into())
+                .spawn(move || settings_store::persist(&path, &saved))
+            {
+                Ok(worker) => self.writer = Some(worker),
                 Err(e) => {
                     self.dirty = true;
                     self.status = format!("保存失败：{e}");
@@ -534,6 +725,7 @@ impl App {
             return;
         }
         self.engine_revision = self.engine_revision.wrapping_add(1);
+        self.probing = false;
         self.disarm();
         self.engine_busy = true;
         self.restart_at = Some(Instant::now() + Duration::from_millis(250));
@@ -544,6 +736,49 @@ impl App {
         self.status = "正在自动更新音频布局，声音会短暂中断…".into();
     }
     fn poll_engine(&mut self) {
+        use std::sync::atomic::Ordering;
+        if runtime::DEVICES_CHANGED.swap(false, Ordering::AcqRel) {
+            self.refresh_after = Some(Instant::now() + Duration::from_millis(600));
+        }
+        if self.refresh_after.is_some_and(|d| Instant::now() >= d) {
+            self.refresh_after = None;
+            self.queue_device_refresh();
+            if self.retry.is_some() {
+                self.retry = Some(Instant::now());
+            }
+        }
+        if let Some(e) = &self.engine {
+            let p = &e.processor;
+            if p.failed.swap(false, Ordering::AcqRel)
+                || (self.started_at.elapsed() >= Duration::from_secs(2)
+                    && !p.buses[0].shared().engine_live())
+            {
+                self.recovering = true;
+                self.queue_restart();
+                if self
+                    .last_recovery
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(8))
+                {
+                    self.restart_at = Some(Instant::now() + Duration::from_secs(8));
+                    self.engine_controller
+                        .stop(self.engine_revision.wrapping_sub(1));
+                }
+                self.last_recovery = Some(Instant::now());
+                self.status = "声卡音频流中断，正在恢复原设备…".into();
+            } else if let Ok(mut errors) = p.errors.try_lock() {
+                if let Some(error) = errors.pop() {
+                    self.status = format!("音频提示：{error}");
+                }
+            }
+        }
+        if self.engine_wanted
+            && !self.engine_busy
+            && self.retry.is_some_and(|d| Instant::now() >= d)
+        {
+            self.retry = None;
+            self.queue_restart();
+        }
+
         let flags = if self.engine.is_some() && self.config.backend == 1 {
             audio::take_asio_events()
         } else {
@@ -558,6 +793,7 @@ impl App {
                 self.status = format!("{reason}：短时间重复请求，已暂停自动重启，请检查声卡设置");
             } else {
                 self.last_recovery = Some(Instant::now());
+                self.recovering = true;
                 self.queue_restart();
                 self.status = format!("{reason}，正在重新打开声卡…");
             }
@@ -576,6 +812,7 @@ impl App {
                     let (inputs, outputs) = graph.counts();
                     // Keep edits made while opening the device; only reconcile hardware metadata.
                     self.graph.reconfigure(inputs, outputs);
+                    self.history = History::default();
                     self.selected = None;
                     self.route = None;
                     self.rename = None;
@@ -600,6 +837,10 @@ impl App {
                     self.status = snapshot.description.clone();
                     usb_audio::log(&format!("Audio engine ready: {}", snapshot.description));
                     self.engine = Some(snapshot);
+                    self.started_at = Instant::now();
+                    self.layout_signature = self.hardware_signature();
+                    self.retry = None;
+                    self.recovering = false;
                     self.engine_busy = false;
                     self.audio_sync_pending = true;
                     self.queue_device_refresh();
@@ -611,11 +852,48 @@ impl App {
                     self.engine_busy = false;
                     self.status = format!("音频启动失败：{error}，请检查设置后重试。");
                     usb_audio::log(&format!("Audio engine failed: {error}"));
-                    if let Some(runtime) = &self.runtime {
+                    if self.recovering && self.engine_wanted {
+                        self.retry = Some(Instant::now() + Duration::from_secs(8));
+                        self.status.push_str(" 将自动重试。");
+                    } else if let Some(runtime) = &self.runtime {
                         runtime.show_window();
                     }
                 }
+                engine_control::Event::Probed { signature, result }
+                    if !self.engine_wanted
+                        && !self.engine_busy
+                        && self.layout_signature == signature =>
+                {
+                    self.probing = false;
+                    match result {
+                        Ok(graph) => {
+                            self.hardware_available = true;
+                            let (ni, no) = graph.counts();
+                            self.graph.reconfigure(ni, no);
+                            self.history = History::default();
+                            for (input, nodes) in [(true, graph.inputs), (false, graph.outputs)] {
+                                self.graph.set_device_names(
+                                    input,
+                                    &nodes
+                                        .into_iter()
+                                        .filter(|n| n.key.starts_with("hardware:"))
+                                        .map(|n| n.device_name)
+                                        .collect::<Vec<_>>(),
+                                );
+                            }
+                            self.selected = None;
+                            self.route = None;
+                            self.rename = None;
+                            self.matrix_click = None;
+                        }
+                        Err(e) => {
+                            self.hardware_available = false;
+                            self.status = e;
+                        }
+                    }
+                }
                 engine_control::Event::Stopped { revision } if revision == self.engine_revision => {
+                    self.status = "音频已暂停，声卡已释放".into();
                     self.engine_busy = false;
                     if self.driver_tools.pending_install {
                         self.driver_tools.pending_install = false;
@@ -645,21 +923,41 @@ impl App {
             }
         }
     }
+    fn hardware_signature(&self) -> String {
+        format!(
+            "{}:{}:{}:{}:{}:{}",
+            self.config.backend,
+            self.config.asio_name,
+            self.config.input,
+            self.config.output,
+            self.config.rate,
+            self.scene
+        )
+    }
     fn start_stop(&mut self) {
+        if self.locked {
+            self.notices.push("直播锁定中，请先解锁");
+            return;
+        }
         if self.driver_tools.busy() {
             self.notices
                 .push("驱动安装结束后会恢复音频，请先完成或取消安装器。");
             return;
         }
-        if self.engine.is_some() || self.engine_busy {
+        if self.engine_busy && !self.engine_wanted {
+            return;
+        }
+        self.recovering = false;
+        if self.engine.is_some() || self.engine_busy || self.retry.is_some() {
+            self.retry = None;
             self.engine_wanted = false;
-            self.engine_busy = false;
+            self.engine_busy = true;
             self.restart_at = None;
             self.engine_revision = self.engine_revision.wrapping_add(1);
             self.disarm();
             self.engine_controller.stop(self.engine_revision);
             self.levels.fill(0.0);
-            self.status = "音频引擎已暂停；点击启动可恢复".into();
+            self.status = "正在释放声卡…".into();
         } else {
             self.engine_wanted = true;
             self.queue_restart();
@@ -670,6 +968,9 @@ impl App {
             return;
         };
         self.matrix_click = None;
+        if !matches!(action, CardAction::Hide { .. }) {
+            self.history = History::default();
+        }
         match action {
             CardAction::Hide { input, group } => {
                 let nodes = if input {
@@ -719,8 +1020,10 @@ impl App {
                     .retain(|key| !key.ends_with(&format!(":app:{}", exe.to_lowercase())));
                 self.dirty = true;
                 self.audio_sync_pending = true;
-                self.queue_restart();
-                self.status = "应用输入及其接线已移除，正在自动更新音频。".into();
+                if self.engine.is_none() {
+                    self.queue_restart();
+                }
+                self.status = "应用输入及其接线已移除".into();
             }
         }
         self.selected = None;
@@ -792,12 +1095,15 @@ impl App {
                             self.settings = true;
                         }
                         ui.add_space(8.0);
-                        let live = self.engine.is_some() || self.engine_busy;
+                        let live =
+                            self.engine.is_some() || self.engine_busy || self.retry.is_some();
                         if widgets::action_tinted(
                             ui,
                             if live { Icon::Stop } else { Icon::Play },
                             if self.engine_busy {
                                 "更新音频…"
+                            } else if self.retry.is_some() {
+                                "停止重试"
                             } else if live {
                                 "暂停音频"
                             } else {
@@ -862,9 +1168,7 @@ impl App {
             });
         }
         let mut next = self.scenes[index].graph.clone();
-        let hot = self.engine.is_some()
-            && self.graph.bus_count == next.bus_count
-            && self.graph.applications == next.applications;
+        let hot = self.engine.is_some() && self.graph.bus_count == next.bus_count;
         if hot {
             let (ni, no) = self.graph.counts();
             next.reconfigure(ni, no);
@@ -885,6 +1189,7 @@ impl App {
         self.levels.fill(0.0);
         self.scene = index;
         self.graph = next;
+        self.history = History::default();
         self.dirty = true;
         self.audio_sync_pending = true;
         self.status = "场景已切换".into();
@@ -905,49 +1210,51 @@ impl App {
             ui.spacing_mut().item_spacing.x = 8.0;
             ui.set_min_height(36.0);
             small(ui, "场景");
-            let mut selected = self.scene;
-            ComboBox::from_id_salt("scenes")
-                .width(205.0)
-                .selected_text(if !self.graph.same_scene(&self.scenes[self.scene].graph) {
-                    format!("{} · 未保存", self.scenes[self.scene].name)
-                } else {
-                    self.scenes[self.scene].name.clone()
-                })
-                .show_ui(ui, |ui| {
-                    for (i, scene) in self.scenes.iter().enumerate() {
-                        ui.selectable_value(&mut selected, i, &scene.name);
+            ui.add_enabled_ui(!self.locked, |ui| {
+                let mut selected = self.scene;
+                ComboBox::from_id_salt("scenes")
+                    .width(205.0)
+                    .selected_text(if !self.graph.same_scene(&self.scenes[self.scene].graph) {
+                        format!("{} · 未保存", self.scenes[self.scene].name)
+                    } else {
+                        self.scenes[self.scene].name.clone()
+                    })
+                    .show_ui(ui, |ui| {
+                        for (i, scene) in self.scenes.iter().enumerate() {
+                            ui.selectable_value(&mut selected, i, &scene.name);
+                        }
+                    });
+                if selected != self.scene {
+                    self.request_scene(selected);
+                }
+                ui.menu_button("＋ 新建", |ui| {
+                    if ui.button("新建空白场景").clicked() {
+                        self.request_scene(self.scenes.len());
+                        ui.close_menu();
+                    }
+                    if ui.button("复制当前场景").clicked() {
+                        self.scene_request = None;
+                        self.scene = self.scenes.len();
+                        self.scenes.push(Scene {
+                            name: format!("场景副本 {}", self.scene + 1),
+                            graph: self.graph.clone(),
+                        });
+                        self.dirty = true;
+                        self.audio_sync_pending = true;
+                        self.status = "场景副本已创建".into();
+                        ui.close_menu();
                     }
                 });
-            if selected != self.scene {
-                self.request_scene(selected);
-            }
-            ui.menu_button("＋ 新建", |ui| {
-                if ui.button("新建空白场景").clicked() {
-                    self.request_scene(self.scenes.len());
-                    ui.close_menu();
-                }
-                if ui.button("复制当前场景").clicked() {
-                    self.scene_request = None;
-                    self.scene = self.scenes.len();
-                    self.scenes.push(Scene {
-                        name: format!("场景副本 {}", self.scene + 1),
-                        graph: self.graph.clone(),
-                    });
-                    self.dirty = true;
-                    self.audio_sync_pending = true;
-                    self.status = "场景副本已创建".into();
-                    ui.close_menu();
+                if action(ui, Icon::Save, "保存场景", false).clicked() {
+                    if let Some(scene) = self.scenes.get_mut(self.scene) {
+                        scene.graph = self.graph.clone();
+                    }
+                    self.save();
+                    if !self.dirty && !self.save_blocked {
+                        self.status = "当前场景已保存".into();
+                    }
                 }
             });
-            if action(ui, Icon::Save, "保存场景", false).clicked() {
-                if let Some(scene) = self.scenes.get_mut(self.scene) {
-                    scene.graph = self.graph.clone();
-                }
-                self.save();
-                if !self.dirty && !self.save_blocked {
-                    self.status = "当前场景已保存".into();
-                }
-            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if widgets::action_tinted(
                     ui,
@@ -1216,6 +1523,7 @@ impl App {
         cards
     }
     fn add_virtual_bus(&mut self) {
+        self.history = History::default();
         match self.graph.add_bus() {
             Ok(()) => {
                 self.selected = None;
@@ -1251,7 +1559,16 @@ impl App {
                 .chain(&self.graph.outputs)
                 .filter(|n| n.visible)
                 .count();
-            small(ui, &format!("{} 个显示通道", visible));
+            if self.locked {
+                if ui.button("直播中 · 解锁").clicked() {
+                    self.locked = false;
+                }
+            } else {
+                small(ui, &format!("{} 个显示通道", visible));
+            }
+            if self.locked {
+                return;
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if action(ui, Icon::Channels, "通道管理", false)
                     .on_hover_text("按实际设备名称选择显示或隐藏，不改变已有接线")
@@ -1464,7 +1781,9 @@ impl App {
                     || (response.hovered() && ui.input(|i| i.pointer.any_released()))
                 {
                     if let Some(i) = self.selected.take() {
-                        self.graph.routes[i][o].on = !self.graph.routes[i][o].on;
+                        let before = self.graph.routes[i][o];
+                        self.graph.routes[i][o].on = !before.on;
+                        self.history.record(&self.graph, i, o, before, false);
                         self.dirty = true;
                         self.audio_sync_pending = true;
                     } else if response.clicked() {
@@ -1830,7 +2149,9 @@ impl App {
                 && self.graph.inputs[i].visible
                 && self.graph.outputs[o].visible
             {
+                let before = *route;
                 route.on = !route.on;
+                self.history.record(&self.graph, i, o, before, false);
                 self.dirty = true;
                 self.audio_sync_pending = true;
             }
@@ -1928,12 +2249,28 @@ impl App {
                     ui,
                     "输入 ↓ / 输出 →    点击切换接线 · 右键或双击调整连接 · 悬停查看完整名称",
                 );
-                ScrollArea::horizontal()
+                ScrollArea::both()
+                    .max_height((height - 70.0).max(140.0))
                     .id_salt("compact_matrix_scroll")
                     .auto_shrink([false, true])
-                    .show(ui, |ui| {
+                    .show_viewport(ui, |ui, view| {
                         let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                        let top = rect.top() + view.min.y;
+                        let left = rect.left() + view.min.x;
+                        let body = Rect::from_min_max(pos2(left + LABEL, top + HEADER), rect.max)
+                            .intersect(ui.clip_rect());
                         let p = ui.painter_at(rect);
+                        let col_clip = Rect::from_min_max(
+                            pos2(left + LABEL, top),
+                            pos2(rect.right(), top + HEADER),
+                        );
+                        let row_clip = Rect::from_min_max(
+                            pos2(left, top + HEADER),
+                            pos2(left + LABEL, rect.bottom()),
+                        );
+                        let first_col = (view.min.x / CELL).floor() as usize;
+                        let last_col =
+                            (((view.max.x - LABEL) / CELL).ceil() as usize).min(outputs.len());
                         let single_line = |name: &str, font: FontId, color: Color32, width: f32| {
                             let mut job = text::LayoutJob::simple(
                                 name.replace(['\r', '\n'], " "),
@@ -1945,9 +2282,11 @@ impl App {
                             job.wrap.break_anywhere = true;
                             p.layout_job(job)
                         };
-                        for (column, &o) in outputs.iter().enumerate() {
+                        for (column, &o) in
+                            outputs.iter().enumerate().take(last_col).skip(first_col)
+                        {
                             let cell = Rect::from_min_size(
-                                rect.min + vec2(LABEL + column as f32 * CELL, 0.0),
+                                pos2(rect.left() + LABEL + column as f32 * CELL, top),
                                 vec2(CELL, HEADER),
                             );
                             let name = self.graph.channel_name(false, o);
@@ -1959,7 +2298,7 @@ impl App {
                                 HEADER - 16.0,
                             );
                             let text_height = galley.size().y;
-                            p.with_clip_rect(cell.shrink(5.0)).add(
+                            p.with_clip_rect(cell.shrink(5.0).intersect(col_clip)).add(
                                 epaint::TextShape::new(
                                     pos2(cell.center().x - text_height * 0.5, cell.bottom() - 8.0),
                                     galley,
@@ -1967,13 +2306,19 @@ impl App {
                                 )
                                 .with_angle(-std::f32::consts::FRAC_PI_2),
                             );
-                            ui.interact(cell, Id::new(("matrix_output", o)), Sense::hover())
-                                .on_hover_text(name);
+                            ui.interact(
+                                cell.intersect(col_clip),
+                                Id::new(("matrix_output", o)),
+                                Sense::hover(),
+                            )
+                            .on_hover_text(name);
                         }
                         for (row, &i) in inputs.iter().enumerate() {
                             let y = rect.top() + HEADER + row as f32 * CELL;
-                            let label =
-                                Rect::from_min_size(pos2(rect.left(), y), vec2(LABEL, CELL));
+                            let label = Rect::from_min_size(pos2(left, y), vec2(LABEL, CELL));
+                            if !label.intersects(row_clip) {
+                                continue;
+                            }
                             if !ui.is_rect_visible(Rect::from_min_size(
                                 pos2(rect.left(), y),
                                 vec2(size.x, CELL),
@@ -1989,15 +2334,19 @@ impl App {
                             let galley =
                                 single_line(&name, FontId::proportional(12.0), TEXT, name_width);
                             let text_height = galley.size().y;
-                            p.with_clip_rect(label.shrink(4.0)).galley(
-                                label.min + vec2(8.0, (CELL - text_height) * 0.5),
-                                galley,
-                                TEXT,
+                            p.with_clip_rect(label.shrink(4.0).intersect(row_clip))
+                                .galley(
+                                    label.min + vec2(8.0, (CELL - text_height) * 0.5),
+                                    galley,
+                                    TEXT,
+                                );
+                            let response = ui.interact(
+                                label.intersect(row_clip),
+                                Id::new(("matrix_input", i)),
+                                Sense::hover(),
                             );
-                            let response =
-                                ui.interact(label, Id::new(("matrix_input", i)), Sense::hover());
                             if let Some(state) = capture {
-                                p.circle_filled(
+                                p.with_clip_rect(row_clip).circle_filled(
                                     pos2(label.right() - 10.0, label.center().y),
                                     3.0,
                                     Self::app_capture_color(&state),
@@ -2010,17 +2359,20 @@ impl App {
                             } else {
                                 response.on_hover_text(&name);
                             }
-                            for (column, &o) in outputs.iter().enumerate() {
+                            for (column, &o) in
+                                outputs.iter().enumerate().take(last_col).skip(first_col)
+                            {
                                 let cell = Rect::from_min_size(
                                     pos2(rect.left() + LABEL + column as f32 * CELL, y),
                                     vec2(CELL, CELL),
                                 );
-                                if !ui.is_rect_visible(cell) {
+                                if !body.is_positive() || !body.intersects(cell) {
                                     continue;
                                 }
                                 let route = self.graph.routes[i][o];
+                                let p = p.with_clip_rect(body);
                                 let response = ui.interact(
-                                    cell,
+                                    cell.intersect(body),
                                     Id::new(("matrix_route", i, o)),
                                     Sense::click(),
                                 );
@@ -2073,7 +2425,7 @@ impl App {
                                                     matches!(event, Event::PointerButton {
                                                     pos, button: PointerButton::Primary,
                                                     pressed: false, ..
-                                                } if cell.contains(*pos))
+                                                } if cell.intersect(body).contains(*pos))
                                                 })
                                                 .take(2)
                                                 .count()
@@ -2199,9 +2551,12 @@ impl App {
                     .show(ui, |ui| {
                         ui_shell::section().show(ui, |ui| {
                             ui.set_width(ui.available_width());
+                if self.locked && self.settings_tab<2 {ui.label("直播锁定中，请先解锁工作台");return;}
                 if self.settings_tab == 3 {
                     self.mcp_panel(ui);
                 } else if self.settings_tab == 2 {
+                    if ui.checkbox(&mut self.locked,"直播锁定（Ctrl+Shift+L）").changed(){self.cancel_edits();}
+                    small(ui,"锁定接线、场景、音频设置、Agent 写入与暂停键。全部静音仍可用。解锁后 Ctrl+Z 撤销接线，Ctrl+Y 重做。");
                     ui.label(RichText::new("连线动效").size(15.0).strong());
                     small(ui, "动效只用于指示信号流向，关闭后音频和电平表仍正常工作。");
                     ui.add_space(8.0);
@@ -2340,12 +2695,27 @@ impl App {
                                         }
                                     });
                                 ui.end_row();
+                                ui.label("I/O 延迟");
+                                ui.horizontal_wrapped(|ui| {
+                                    for (ms, label) in [(2, "极速"), (4, "低延迟"), (8, "稳定")] {
+                                        ui.selectable_value(&mut draft.io_ms, ms, label);
+                                    }
+                                });
+                                ui.end_row();
+                                ui.label("队列目标");
+                                ui.label(format!("Windows 至少 {} ms · DAW 返回{}",
+                                    draft.io_ms, if draft.io_ms >= 8 { "多留一块" } else { "整块就绪即读" }));
+                                ui.end_row();
                                 if draft.backend == 1 {
                                     ui.label("缓冲区");
                                     ComboBox::from_id_salt("buffer")
                                         .selected_text(format!("{} 帧", draft.buffer))
                                         .show_ui(ui, |ui| {
-                                            for b in [64, 128, 256, 512, 1024, 2048] {
+                                            let caps=self.engine_controller.caps.try_lock().ok().and_then(|v|v.as_ref().filter(|(name,_)|*name==draft.asio_name).map(|(_,b)|*b));
+                                            let mut choices=vec![32,64,128,256,512,1024,2048];
+                                            if let Some(bounds)=caps {choices.extend([bounds.0 as usize,bounds.1 as usize,bounds.2 as usize]);choices.sort_unstable();choices.dedup();choices.retain(|&b|audio::valid_buffer(b,bounds));}
+                                            else {ui.label("打开声卡后筛选支持的缓冲");}
+                                            for b in choices {
                                                 ui.selectable_value(
                                                     &mut draft.buffer,
                                                     b,
@@ -2382,7 +2752,7 @@ impl App {
                                     if draft.backend == 1
                                         && ui.add(Button::new("声卡控制面板")).clicked()
                                     {
-                                        if self.engine.is_some() || self.engine_busy || self.driver_tools.busy() {
+                                        if self.probing || self.engine.is_some() || self.engine_busy || self.driver_tools.busy() {
                                             self.notices
                                                 .push("请先停止音频引擎，再打开声卡控制面板。");
                                         } else if let Some(d) = self
@@ -2432,7 +2802,11 @@ impl App {
         small(ui,"ASIO 前面是物理通道，后面按创建数量追加虚拟通道。Windows 与 DAW 共用虚拟总线，每个通道组内的 L/R 可独立接线。");
         ui.horizontal(|ui| {
             if button(ui, "注册统一 ASIO…", true).clicked() {
-                if self.engine.is_some() || self.engine_busy || self.driver_tools.busy() {
+                if self.probing
+                    || self.engine.is_some()
+                    || self.engine_busy
+                    || self.driver_tools.busy()
+                {
                     self.notices
                         .push("请停止引擎并关闭 DAW，再注册 ASIO 设备。");
                 } else {
@@ -2440,7 +2814,11 @@ impl App {
                 }
             }
             if button(ui, "卸载统一 ASIO…", false).clicked() {
-                if self.engine.is_some() || self.engine_busy || self.driver_tools.busy() {
+                if self.probing
+                    || self.engine.is_some()
+                    || self.engine_busy
+                    || self.driver_tools.busy()
+                {
                     self.notices
                         .push("请停止引擎并关闭 DAW，再卸载 ASIO 设备。");
                 } else {
@@ -2613,6 +2991,10 @@ impl App {
         });
     }
     fn request_driver_install(&mut self) {
+        if self.probing || self.locked {
+            self.notices.push("请等待设备检测完成并解锁工作台。");
+            return;
+        }
         if !driver_tools::bundled_path().is_file() {
             self.notices
                 .push("未找到随包驱动安装器，请完整解压软件包后再试。");
@@ -2753,10 +3135,7 @@ impl App {
                 self.refresh_app_candidates();
             }
             if self.engine.is_some() {
-                ui.label(
-                    RichText::new("添加或移除应用会自动更新音频布局，声音将短暂中断。")
-                        .color(COLORS[3]),
-                );
+                ui.label(RichText::new("添加或移除应用只更新对应采集通道。").color(COLORS[3]));
             }
             small(ui, "已添加的应用可在输入来源中找到；L/R 可分别接线。");
             ui.add(
@@ -2830,13 +3209,16 @@ impl App {
         });
         self.app_picker = open;
         if let Some(target) = chosen {
+            self.history = History::default();
             match self.graph.add_application(target) {
                 Ok(()) => {
                     self.dirty = true;
                     self.audio_sync_pending = true;
                     self.selected = Some(self.graph.inputs.len() - 1);
-                    self.queue_restart();
-                    self.status = "应用输入已添加，音频布局正在自动更新".into();
+                    if self.engine.is_none() {
+                        self.queue_restart();
+                    }
+                    self.status = "应用输入已添加".into();
                     self.app_picker = false;
                 }
                 Err(e) => self.status = e,
@@ -3043,6 +3425,7 @@ impl App {
                     ui.add_space(10.0);
                     ui.spacing_mut().slider_width = 220.0;
                     let r = &mut self.graph.routes[i][o];
+                    let before = *r;
                     ui.add_space(10.0);
                     if ui.checkbox(&mut r.on, "启用连接").changed() {
                         self.dirty = true;
@@ -3070,6 +3453,13 @@ impl App {
                         self.audio_sync_pending = true;
                         removed = true;
                     }
+                    self.history.record(
+                        &self.graph,
+                        i,
+                        o,
+                        before,
+                        ui.input(|i| i.pointer.primary_down() && !i.pointer.primary_pressed()),
+                    );
                 });
             if !open || removed || open_check {
                 self.route = None;
@@ -3189,12 +3579,19 @@ impl eframe::App for App {
         if self.screenshot.is_none() {
             self.about.updates.poll(ctx);
         }
+        self.finish_write(false);
         self.poll_engine();
         self.poll_driver_tools();
+        self.diagnostics
+            .sample(self.engine.as_ref().map(|e| e.processor.as_ref()));
         self.poll_mcp();
         if self.audio_sync_pending {
             if let Some(e) = &self.engine {
-                e.processor.sync(&self.graph, self.panic);
+                e.processor.sync(
+                    &self.graph,
+                    self.panic,
+                    Some(self.history.active(&self.graph)),
+                );
             }
             self.audio_sync_pending = false;
         }
@@ -3208,33 +3605,29 @@ impl eframe::App for App {
             // Audio callbacks keep running independently. No canvas work while minimized.
             self.matrix_click = None;
             if self.dirty && self.last_save.elapsed() > Duration::from_secs(3) {
-                self.save();
+                self.persist(false);
             }
             ctx.request_repaint_after(Duration::from_millis(250));
             return;
         }
-        if self.engine.is_none() && !self.engine_busy && !self.driver_tools.busy() {
-            let signature = format!(
-                "{}:{}:{}:{}:{}:{}",
-                self.config.backend,
-                self.config.asio_name,
-                self.config.input,
-                self.config.output,
-                self.config.rate,
-                self.scene
-            );
+        if !self.engine_wanted
+            && self.engine.is_none()
+            && !self.engine_busy
+            && !self.driver_tools.busy()
+            && self.screenshot.is_none()
+        {
+            let signature = self.hardware_signature();
             if signature != self.layout_signature {
                 self.layout_signature = signature;
                 self.selected = None;
                 self.route = None;
                 self.rename = None;
-                match audio::refresh_hardware(&self.config, &mut self.graph) {
-                    Ok(()) => self.hardware_available = true,
-                    Err(error) => {
-                        self.hardware_available = false;
-                        self.status = error;
-                    }
-                }
+                self.probing = true;
+                self.engine_controller.probe(
+                    self.layout_signature.clone(),
+                    self.config.clone(),
+                    self.graph.clone(),
+                );
             }
         }
         self.levels
@@ -3250,15 +3643,11 @@ impl eframe::App for App {
                 for (a, b) in self.levels.iter_mut().zip(levels) {
                     *a = b.max(*a * 0.75);
                 }
-                if let Ok(mut errors) = e.processor.errors.try_lock() {
-                    if let Some(e) = errors.pop() {
-                        self.status = format!("音频提示：{e}");
-                    }
-                }
             }
             self.last_levels = Instant::now();
         }
-        if self.last_devices.elapsed() > Duration::from_secs(2) {
+        if Instant::now() >= self.next_status {
+            self.next_status = Instant::now() + Duration::from_secs(1);
             self.system_status = self
                 .engine
                 .as_ref()
@@ -3270,10 +3659,12 @@ impl eframe::App for App {
                         "Windows 虚拟设备已禁用".into()
                     }
                 });
-            if self.engine.is_some() {
+            if self.engine.is_some() && self.last_devices.elapsed() > Duration::from_secs(30) {
                 self.queue_device_refresh();
             }
-            self.last_devices = Instant::now();
+            if self.last_devices.elapsed() > Duration::from_secs(30) {
+                self.last_devices = Instant::now();
+            }
         }
         if let Some(receiver) = &self.device_refresh {
             match receiver.try_recv() {
@@ -3286,6 +3677,7 @@ impl eframe::App for App {
                 Err(std::sync::mpsc::TryRecvError::Empty) => (),
             }
         }
+        self.hotkeys(ctx);
         ui_shell::background(ctx);
         self.header(ctx);
         self.footer(ctx);
@@ -3299,15 +3691,16 @@ impl eframe::App for App {
                 self.scene_bar(ui);
                 self.channel_toolbar(ui);
                 let board_height = ui.available_height().max(180.0);
-                ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        if self.tab == 0 {
-                            self.board(ui, board_height);
-                        } else {
-                            self.matrix(ui, board_height);
-                        }
-                    });
+                if self.locked {
+                    ui.disable();
+                }
+                if self.tab == 0 {
+                    ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| self.board(ui, board_height));
+                } else {
+                    self.matrix(ui, board_height);
+                }
             });
         if self.settings {
             self.settings_window(ctx);
@@ -3325,6 +3718,7 @@ impl eframe::App for App {
             self.engine.as_ref().map(|e| e.processor.as_ref()),
             &self.levels,
             &mut self.graph,
+            self.locked,
         ) {
             self.audio_sync_pending = true;
             self.dirty = true;
@@ -3344,12 +3738,16 @@ impl eframe::App for App {
         self.finish_matrix_click(ctx);
         if self.audio_sync_pending {
             if let Some(e) = &self.engine {
-                e.processor.sync(&self.graph, self.panic);
+                e.processor.sync(
+                    &self.graph,
+                    self.panic,
+                    Some(self.history.active(&self.graph)),
+                );
             }
             self.audio_sync_pending = false;
         }
         if self.dirty && self.last_save.elapsed() > Duration::from_secs(3) {
-            self.save();
+            self.persist(false);
         }
         if self.status != self.last_notice {
             self.notices.push(self.status.clone());
@@ -3417,14 +3815,16 @@ fn main() -> eframe::Result {
     {
         let result = (|| -> Result<(), String> {
             let source = args.get(index + 1).ok_or("缺少旧配置文件路径")?;
-            if data_path().exists() {
+            if data_path().try_exists().map_err(|e| e.to_string())?
+                || data_path()
+                    .with_extension("json.bak")
+                    .try_exists()
+                    .map_err(|e| e.to_string())?
+            {
                 return Ok(());
             }
             let bytes = std::fs::read(source).map_err(|e| e.to_string())?;
-            let value: serde_json::Value =
-                serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-            serde_json::from_value::<Config>(value["config"].clone()).map_err(|e| e.to_string())?;
-            Graph::from_value(value["graph"].clone()).ok_or("旧配置中的通道路由无效")?;
+            settings_store::decode(&bytes).ok_or("旧配置、路由或场景无效，未导入")?;
             let target = data_path();
             if let Some(parent) = target.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;

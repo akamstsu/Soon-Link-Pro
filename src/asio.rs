@@ -47,6 +47,9 @@ pub fn unified_installed() -> bool {
 pub struct Asio {
     pub ptr: *mut c_void,
     com: bool,
+    started: bool,
+    created: bool,
+    callbacks: Option<Box<Callbacks>>,
 }
 macro_rules! call {($self:expr,$idx:expr,$fn:ty $(,$arg:expr)*)=>{{let table=*($self.ptr as *const *const usize);let f: $fn=std::mem::transmute(*table.add($idx));f($self.ptr $(,$arg)*)}};}
 impl Asio {
@@ -69,6 +72,9 @@ impl Asio {
             let x = Self {
                 ptr: p,
                 com: hr >= 0,
+                started: false,
+                created: false,
+                callbacks: None,
             };
             x.initialize()?;
             Ok(x)
@@ -121,6 +127,22 @@ impl Asio {
             ))?;
             Ok((i, o))
         }
+    }
+    pub fn latencies(&self) -> Option<(u32, u32)> {
+        // IASIO::getLatencies, after createBuffers on the owning COM thread.
+        // Both writable ASIO long values are stack-owned for this call only.
+        let (mut input, mut output) = (0i32, 0i32);
+        let code = unsafe {
+            call!(
+                self,
+                10,
+                unsafe extern "system" fn(*mut c_void, *mut i32, *mut i32) -> i32,
+                &mut input,
+                &mut output
+            )
+        };
+        (matches!(code, 0 | 0x3f4847a0) && input >= 0 && output >= 0)
+            .then_some((input as u32, output as u32))
     }
     pub fn sizes(&self) -> Result<(i32, i32, i32, i32), String> {
         unsafe {
@@ -184,7 +206,22 @@ impl Asio {
             Ok(c)
         }
     }
-    pub fn create(&self, b: &mut [BufferInfo], frames: usize, c: &Callbacks) -> Result<(), String> {
+    pub fn create(
+        &mut self,
+        b: &mut [BufferInfo],
+        frames: usize,
+        c: Callbacks,
+    ) -> Result<(), String> {
+        if self.created
+            || !(1..=MAX_BUFFER).contains(&frames)
+            || b.is_empty()
+            || b.len() > MAX_HARDWARE_CHANNELS * 2
+        {
+            return Err("无效的 ASIO 缓冲布局".into());
+        }
+        // Drivers may retain the callback table until disposeBuffers.
+        self.callbacks = Some(Box::new(c));
+        let c = self.callbacks.as_deref().unwrap();
         unsafe {
             self.result(call!(
                 self,
@@ -200,24 +237,39 @@ impl Asio {
                 b.len() as i32,
                 frames as i32,
                 c
-            ))
+            ))?;
         }
+        self.created = true;
+        if b.iter().any(|x| x.buffers.iter().any(|p| p.is_null())) {
+            self.dispose();
+            return Err("声卡未返回有效缓冲区".into());
+        }
+        Ok(())
     }
-    pub fn start(&self) -> Result<(), String> {
+    pub fn start(&mut self) -> Result<(), String> {
         unsafe {
             self.result(call!(
                 self,
                 7,
                 unsafe extern "system" fn(*mut c_void) -> i32
-            ))
+            ))?;
+            self.started = true;
+            Ok(())
         }
     }
-    pub fn stop(&self) {
+    pub fn stop(&mut self) {
+        if !std::mem::take(&mut self.started) {
+            return;
+        }
         unsafe {
             call!(self, 8, unsafe extern "system" fn(*mut c_void) -> i32);
         }
     }
-    pub fn dispose(&self) {
+    pub fn dispose(&mut self) {
+        self.stop();
+        if !std::mem::take(&mut self.created) {
+            return;
+        }
         unsafe {
             call!(self, 20, unsafe extern "system" fn(*mut c_void) -> i32);
         }
@@ -230,7 +282,6 @@ impl Asio {
 }
 impl Drop for Asio {
     fn drop(&mut self) {
-        self.stop();
         self.dispose();
         unsafe {
             call!(self, 2, unsafe extern "system" fn(*mut c_void) -> u32);

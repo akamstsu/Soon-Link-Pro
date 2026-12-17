@@ -124,7 +124,7 @@ impl Uac2Streams for Streams {
         let b = self.bus;
         let now = clock_ms();
         let last = p.windows_render_heartbeat[b].swap(now, Ordering::Relaxed);
-        let Ok(mut reader) = self.reader.lock() else {
+        let Ok(mut reader) = self.reader.try_lock() else {
             samples.fill(0);
             return;
         };
@@ -133,12 +133,18 @@ impl Uac2Streams for Streams {
             reader.reset();
         }
         p.windows_render_enabled[b].store(true, Ordering::Release);
+        reader.set_block(p.hardware.shared().engine_block.load(Ordering::Acquire) as usize);
+        let before = (reader.underruns, reader.resyncs);
         for frame in samples.chunks_exact_mut(2) {
             let value = reader.next(&p.windows_render[b]);
             for c in 0..2 {
                 frame[c] = ((value[c].clamp(-1.0, 1.0) as f64 * 2147483647.0) as i32) & !255;
             }
         }
+        p.capture_underruns
+            .fetch_add(reader.underruns - before.0, Ordering::Relaxed);
+        p.resyncs
+            .fetch_add(reader.resyncs - before.1, Ordering::Relaxed);
         p.windows_render_frames[b].fetch_add((samples.len() / 2) as u64, Ordering::Relaxed);
     }
 }
@@ -157,79 +163,10 @@ impl Transport {
         let signal = stop.clone();
         let status = Arc::new(Mutex::new("正在创建 Windows 虚拟设备…".into()));
         let report = status.clone();
-        let worker=thread::Builder::new().name("patchbay-usb-audio".into()).spawn(move || {
-            log(&format!("Starting dynamic Windows device pairs: {} Hz, buffer {} frames",p.rate,buffer));
-            let mut ports=Vec::new();
-            let result=(|| -> Result<(),String> {
-                let server=Server::start(0,Arc::new(MonotonicClock::new())).map_err(|e|e.to_string())?;
-                for bus in 0..p.virtual_buses {
-                    let cfg=Uac2Config {vendor_id:0x1209,product_id:0x0001,bcd_device:0x0100,
-                        manufacturer:"Soon Link Pro".into(), product:name(bus),
-                        serial:format!("soon-link-pro-v1-{}-{}",bus+1,identity_rate), sample_rate:p.rate,
-                        playback_channels:2,capture_channels:2,
-                        playback_name:Some(endpoint_name(&name(bus), bus, true)),
-                        capture_name:Some(endpoint_name(&name(bus), bus, false)),capture_connector:false,
-                        endpoint_volume:true};
-                    let streams=Arc::new(Streams{processor:p.clone(),bus,reader:Mutex::new(Reader::new(p.rate,buffer))});
-                    server.add(&format!("1-{}",bus+1),Arc::new(Uac2Device::new(cfg,streams)?));
-                }
-                let mut pending: Vec<_> = (0..p.virtual_buses).collect();
-                let mut delay = 5;
-                while !signal.load(Ordering::Acquire) {
-                    if pending.is_empty() {
-                        thread::park_timeout(Duration::from_secs(1));
-                        continue;
-                    }
-                    pending.retain(|&bus| {
-                        if signal.load(Ordering::Acquire) { return true; }
-                        *report.lock().unwrap()=format!("已连接 {} 组，正在连接 Virtual {}",ports.len(),bus+1);
-                        match usbip_exe::attach(&exe,server.port(),&format!("1-{}",bus+1)) {
-                            Ok(port) => {
-                                ports.push(port);
-                                p.system_driver_active.store(true,Ordering::Release);
-                                log(&format!("{} attached on USB/IP port {}",name(bus),port));
-                                false
-                            }
-                            Err(error) => {
-                                log(&format!("{} attach failed: {error}",name(bus)));
-                                true
-                            }
-                        }
-                    });
-                    let mut text = format!("Windows 虚拟设备已连接 {}/{} 组",ports.len(),p.virtual_buses);
-                    if !pending.is_empty() {
-                        let ids = pending.iter().map(|b| (b+1).to_string()).collect::<Vec<_>>().join("、");
-                        text.push_str(&format!(" · 第 {ids} 组失败，{delay} 秒后重试"));
-                    }
-                    *report.lock().unwrap()=text;
-                    if !pending.is_empty() && !signal.load(Ordering::Acquire) {
-                        thread::park_timeout(Duration::from_secs(delay));
-                        delay = (delay * 2).min(60);
-                    }
-                }
-                // Detach only our own ports while the local server is still alive.
-                for bus in 0..p.virtual_buses {
-                    log(&format!("{} playback_frames={} capture_frames={} playback_dropped={} capture_dropped={}",name(bus),
-                        p.windows_capture_frames[bus].load(Ordering::Relaxed),p.windows_render_frames[bus].load(Ordering::Relaxed),
-                        p.windows_capture[bus].dropped.load(Ordering::Relaxed),p.windows_render[bus].dropped.load(Ordering::Relaxed)));
-                }
-                let mut cleanup=Vec::new();
-                for port in ports.drain(..).rev() { if let Err(e)=usbip_exe::detach(&exe,port) {cleanup.push(e);} }
-                if !cleanup.is_empty() { return Err(cleanup.join("; ")); }
-                drop(server); Ok(())
-            })();
-            // Partial startup failures also release every successfully attached port.
-            for port in ports.into_iter().rev() { let _=usbip_exe::detach(&exe,port); }
-            p.system_driver_active.store(false,Ordering::Release);
-            for enabled in &p.windows_render_enabled { enabled.store(false,Ordering::Release); }
-            if let Err(error)=result {
-                let error=format!("虚拟设备连接失败：{error}");
-                log(&error);
-                *report.lock().unwrap()=error.clone();
-                if let Ok(mut errors)=p.errors.lock() { errors.push(error); }
-            }
-            log("Windows virtual device worker stopped");
-        }).map_err(|e|e.to_string())?;
+        let worker = thread::Builder::new()
+            .name("patchbay-usb-audio".into())
+            .spawn(move || run_transport(p, exe, buffer, identity_rate, signal, report))
+            .map_err(|e| e.to_string())?;
         Ok(Self {
             stop,
             worker: Some(worker),
@@ -250,5 +187,170 @@ impl Drop for Transport {
             worker.thread().unpark();
             let _ = worker.join();
         }
+    }
+}
+
+fn run_transport(
+    p: Arc<Processor>,
+    exe: std::path::PathBuf,
+    buffer: usize,
+    identity_rate: u32,
+    signal: Arc<AtomicBool>,
+    report: Arc<Mutex<String>>,
+) {
+    log(&format!(
+        "Starting dynamic Windows device pairs: {} Hz, buffer {} frames",
+        p.rate, buffer
+    ));
+    let mut ports = std::collections::BTreeMap::<usize, u32>::new();
+    let result = serve(
+        &p,
+        &exe,
+        buffer,
+        identity_rate,
+        &signal,
+        &report,
+        &mut ports,
+    );
+
+    p.system_driver_active.store(false, Ordering::Release);
+    for enabled in &p.windows_render_enabled {
+        enabled.store(false, Ordering::Release);
+    }
+    if let Err(error) = result {
+        let error = format!("虚拟设备连接失败：{error}");
+        log(&error);
+        *report.lock().unwrap() = error.clone();
+        if let Ok(mut errors) = p.errors.lock() {
+            errors.push(error);
+        }
+    }
+    log("Windows virtual device worker stopped");
+}
+
+fn serve(
+    p: &Arc<Processor>,
+    exe: &std::path::Path,
+    buffer: usize,
+    identity_rate: u32,
+    signal: &AtomicBool,
+    report: &Mutex<String>,
+    ports: &mut std::collections::BTreeMap<usize, u32>,
+) -> Result<(), String> {
+    let server = Server::start(0, Arc::new(MonotonicClock::new())).map_err(|e| e.to_string())?;
+    for bus in 0..p.virtual_buses {
+        let cfg = Uac2Config {
+            vendor_id: 0x1209,
+            product_id: 0x0001,
+            bcd_device: 0x0100,
+            manufacturer: "Soon Link Pro".into(),
+            product: name(bus),
+            serial: format!("soon-link-pro-v1-{}-{}", bus + 1, identity_rate),
+            sample_rate: p.rate,
+            playback_channels: 2,
+            capture_channels: 2,
+            playback_name: Some(endpoint_name(&name(bus), bus, true)),
+            capture_name: Some(endpoint_name(&name(bus), bus, false)),
+            capture_connector: false,
+            endpoint_volume: true,
+        };
+        let streams = Arc::new(Streams {
+            processor: p.clone(),
+            bus,
+            reader: Mutex::new(Reader::new(p.rate, buffer, p.io_ms)),
+        });
+        server.add(
+            &format!("1-{}", bus + 1),
+            Arc::new(Uac2Device::new(cfg, streams)?),
+        );
+    }
+    let mut retry = vec![(std::time::Instant::now(), 1u64); p.virtual_buses];
+    while !signal.load(Ordering::Acquire) {
+        for (bus, (next, delay)) in retry.iter_mut().enumerate() {
+            if signal.load(Ordering::Acquire) {
+                break;
+            }
+            let id = format!("1-{}", bus + 1);
+            if ports.contains_key(&bus) {
+                if server.imported(&id) {
+                    continue;
+                }
+                // Lost sessions no longer own that port number. It may already be reused.
+                ports.remove(&bus);
+                *next = std::time::Instant::now() + Duration::from_secs(1);
+                log(&format!("{} disconnected", name(bus)));
+            }
+            if std::time::Instant::now() < *next {
+                continue;
+            }
+            *report.lock().unwrap() = format!("正在连接 Virtual {}", bus + 1);
+            match usbip_exe::attach_until(exe, server.port(), &id, Some(signal)) {
+                Ok(port) => {
+                    ports.insert(bus, port);
+                    *delay = 1;
+                    log(&format!("{} attached on port {port}", name(bus)));
+                }
+                Err(e) => {
+                    *next = std::time::Instant::now() + Duration::from_secs(*delay);
+                    *delay = (*delay * 2).min(60);
+                    log(&format!("{} attach failed: {e}", name(bus)));
+                }
+            }
+        }
+        p.system_driver_active
+            .store(!ports.is_empty(), Ordering::Release);
+        let missing = (0..p.virtual_buses)
+            .filter(|b| !ports.contains_key(b))
+            .map(|b| (b + 1).to_string())
+            .collect::<Vec<_>>();
+        let mut text = format!(
+            "Windows 虚拟设备已连接 {}/{} 组",
+            ports.len(),
+            p.virtual_buses
+        );
+        if !missing.is_empty() {
+            text.push_str(&format!(" · 第 {} 组等待重连", missing.join("、")));
+        }
+        *report.lock().unwrap() = text;
+        if !signal.load(Ordering::Acquire) {
+            thread::park_timeout(Duration::from_secs(1));
+        }
+    }
+    // Detach only our own ports while the local server is still alive.
+    for bus in 0..p.virtual_buses {
+        log(&format!(
+            "{} playback_frames={} capture_frames={} playback_dropped={} capture_dropped={}",
+            name(bus),
+            p.windows_capture_frames[bus].load(Ordering::Relaxed),
+            p.windows_render_frames[bus].load(Ordering::Relaxed),
+            p.windows_capture[bus].dropped.load(Ordering::Relaxed),
+            p.windows_render[bus].dropped.load(Ordering::Relaxed)
+        ));
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    let mut cleanup = Vec::new();
+    let owned = ports
+        .iter()
+        .filter(|(b, _)| server.imported(&format!("1-{}", **b + 1)))
+        .map(|(_, port)| *port)
+        .collect::<Vec<_>>();
+    for group in owned.chunks(4) {
+        thread::scope(|scope| {
+            let tasks = group
+                .iter()
+                .map(|port| scope.spawn(|| usbip_exe::detach_until(exe, *port, deadline)))
+                .collect::<Vec<_>>();
+            for task in tasks {
+                if let Ok(Err(e)) = task.join() {
+                    cleanup.push(e);
+                }
+            }
+        });
+    }
+    drop(server);
+    if cleanup.is_empty() {
+        Ok(())
+    } else {
+        Err(cleanup.join("; "))
     }
 }

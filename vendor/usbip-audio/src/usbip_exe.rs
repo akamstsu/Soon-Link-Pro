@@ -14,21 +14,30 @@ fn command(path: &std::path::Path) -> Command {
     cmd
 }
 
-fn run(command: &mut Command) -> Result<Output, String> {
+fn run(
+    command: &mut Command,
+    deadline: Instant,
+    stop: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<Output, String> {
     let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| e.to_string())?;
-    let deadline = Instant::now() + Duration::from_secs(15);
+
     loop {
         match child.try_wait() {
             Ok(Some(_)) => return child.wait_with_output().map_err(|e| e.to_string()),
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            Ok(None)
+                if Instant::now() < deadline
+                    && !stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire)) =>
+            {
+                std::thread::sleep(Duration::from_millis(20))
+            }
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err("usbip.exe timed out after 15 seconds".into());
+                return Err("usbip.exe timed out or cancelled".into());
             }
             Err(error) => {
                 let _ = child.kill();
@@ -53,17 +62,29 @@ pub fn find() -> Option<PathBuf> {
 
 /// Attaches `busid` of the server on `127.0.0.1:port`; returns the usbip-win2 port it was attached to.
 pub fn attach(usbip: &std::path::Path, port: u16, busid: &str) -> Result<u32, String> {
-    let output = run(command(usbip)
-        .args([
-            "--tcp-port",
-            &port.to_string(),
-            "attach",
-            "--remote",
-            "127.0.0.1",
-            "--bus-id",
-            busid,
-        ])
-        .args(["--once", "--terse"]))
+    attach_until(usbip, port, busid, None)
+}
+pub fn attach_until(
+    usbip: &std::path::Path,
+    port: u16,
+    busid: &str,
+    stop: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<u32, String> {
+    let output = run(
+        command(usbip)
+            .args([
+                "--tcp-port",
+                &port.to_string(),
+                "attach",
+                "--remote",
+                "127.0.0.1",
+                "--bus-id",
+                busid,
+            ])
+            .args(["--once", "--terse"]),
+        Instant::now() + Duration::from_secs(15),
+        stop,
+    )
     .map_err(|e| format!("could not run {}: {e}", usbip.display()))?;
     if !output.status.success() {
         return Err(format!(
@@ -80,8 +101,18 @@ pub fn attach(usbip: &std::path::Path, port: u16, busid: &str) -> Result<u32, St
 
 /// Detaches a port this application attached.
 pub fn detach(usbip: &std::path::Path, port: u32) -> Result<(), String> {
-    let output = run(command(usbip).args(["detach", "--port", &port.to_string()]))
-        .map_err(|e| format!("could not run {}: {e}", usbip.display()))?;
+    detach_until(usbip, port, Instant::now() + Duration::from_secs(15))
+}
+pub fn detach_until(usbip: &std::path::Path, port: u32, deadline: Instant) -> Result<(), String> {
+    if Instant::now() >= deadline {
+        return Err(format!("Detach deadline elapsed for port {port}"));
+    }
+    let output = run(
+        command(usbip).args(["detach", "--port", &port.to_string()]),
+        deadline,
+        None,
+    )
+    .map_err(|e| format!("could not run {}: {e}", usbip.display()))?;
     output.status.success().then_some(()).ok_or_else(|| {
         format!(
             "usbip detach of port {port} failed: {}{}",

@@ -4,11 +4,19 @@ use std::io::{self, ErrorKind};
 use std::path::Path;
 use std::{fs, io::Write};
 
-fn decode(bytes: &[u8]) -> Option<Value> {
+pub fn decode(bytes: &[u8]) -> Option<Value> {
     let data: Value = serde_json::from_slice(bytes).ok()?;
     Graph::from_value(data.get("graph")?.clone())?;
     if let Some(config) = data.get("config") {
-        serde_json::from_value::<Config>(config.clone()).ok()?;
+        let cfg = serde_json::from_value::<Config>(config.clone()).ok()?;
+        if cfg.backend > 1
+            || cfg.rate == 0
+            || cfg.rate > 384000
+            || !(1..=bridge::MAX_BUFFER).contains(&cfg.buffer)
+            || !matches!(cfg.io_ms, 2 | 4 | 8)
+        {
+            return None;
+        }
     }
     if let Some(scenes) = data.get("scenes") {
         for scene in scenes.as_array()? {
@@ -61,6 +69,11 @@ fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
     fs::rename(tmp, path)
 }
 
+pub fn persist(path: &Path, snapshot: &crate::Saved) -> io::Result<()> {
+    let bytes = serde_json::to_vec_pretty(snapshot)?;
+    write(path, &bytes)
+}
+
 pub fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -91,6 +104,17 @@ pub fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn import_and_reload_validate_every_scene_and_buffer() {
+        let mut v = serde_json::json!({"graph":Graph::new(2,2),"config":{"buffer":128},"scenes":[{"name":"直播","graph":Graph::new(2,2)}]});
+        assert!(decode(v.to_string().as_bytes()).is_some());
+        v["scenes"][0]["graph"]["routes"] = serde_json::json!([]);
+        assert!(decode(v.to_string().as_bytes()).is_none());
+        v["scenes"] = serde_json::json!([]);
+        v["config"]["buffer"] = serde_json::json!(4294967424u64);
+        assert!(decode(v.to_string().as_bytes()).is_none());
+    }
 
     #[test]
     fn corrupt_primary_preserves_backup_and_original_bytes() {

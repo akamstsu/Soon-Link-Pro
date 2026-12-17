@@ -1,5 +1,5 @@
 use crate::audio::{Config, Engine, Graph, Processor};
-use crate::process_capture::{CaptureState, SharedCaptureState};
+use crate::process_capture::CaptureState;
 use std::{
     sync::{mpsc, Arc, Mutex},
     thread::{self, JoinHandle},
@@ -10,7 +10,6 @@ pub struct Snapshot {
     pub processor: Arc<Processor>,
     pub description: String,
     status: Arc<Mutex<String>>,
-    app_captures: Vec<SharedCaptureState>,
 }
 impl Snapshot {
     pub fn system_status(&self) -> String {
@@ -20,14 +19,14 @@ impl Snapshot {
             .unwrap_or_else(|_| "设备状态正在更新".into())
     }
     pub fn app_capture_state(&self, slot: usize) -> Option<CaptureState> {
-        self.app_captures
-            .get(slot)?
-            .try_lock()
-            .ok()
-            .map(|state| state.clone())
+        self.processor.app_state(slot)
     }
 }
 pub enum Event {
+    Probed {
+        signature: String,
+        result: Result<Graph, String>,
+    },
     Started {
         revision: u64,
         graph: Graph,
@@ -42,6 +41,11 @@ pub enum Event {
     },
 }
 enum Command {
+    Probe {
+        signature: String,
+        config: Config,
+        graph: Graph,
+    },
     Restart {
         revision: u64,
         config: Config,
@@ -53,12 +57,15 @@ enum Command {
     Shutdown,
 }
 pub struct Controller {
+    pub caps: crate::audio::Capabilities,
     commands: mpsc::Sender<Command>,
     events: mpsc::Receiver<Event>,
     worker: Option<JoinHandle<()>>,
 }
 impl Controller {
     pub fn new() -> Self {
+        let caps = crate::audio::Capabilities::default();
+        let worker_caps = caps.clone();
         let (commands, receive) = mpsc::channel();
         let (send, events) = mpsc::channel();
         let worker = thread::Builder::new()
@@ -77,9 +84,27 @@ impl Controller {
                                 }
                                 command = next;
                             }
+                            if let Command::Probe {
+                                signature,
+                                config,
+                                mut graph,
+                            } = command
+                            {
+                                if engine.is_none() {
+                                    let result = crate::audio::refresh_hardware(
+                                        &config,
+                                        &mut graph,
+                                        &worker_caps,
+                                    )
+                                    .map(|_| graph);
+                                    let _ = send.send(Event::Probed { signature, result });
+                                }
+                                continue;
+                            }
                             engine = None;
                             status = None;
                             match command {
+                                Command::Probe { .. } => unreachable!(),
                                 Command::Shutdown => break,
                                 Command::Stop { revision } => {
                                     let _ = send.send(Event::Stopped { revision });
@@ -88,7 +113,7 @@ impl Controller {
                                     revision,
                                     config,
                                     mut graph,
-                                } => match Engine::start(&config, &mut graph) {
+                                } => match Engine::start(&config, &mut graph, &worker_caps) {
                                     Ok(active) => {
                                         let state = Arc::new(Mutex::new(
                                             active
@@ -107,7 +132,6 @@ impl Controller {
                                             processor: active.processor.clone(),
                                             description: active.description.clone(),
                                             status: state.clone(),
-                                            app_captures: active.app_capture_states(),
                                         };
                                         engine = Some(active);
                                         status = Some(state);
@@ -131,7 +155,8 @@ impl Controller {
                             }
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {
-                            if let (Some(active), Some(state)) = (&engine, &status) {
+                            if let (Some(active), Some(state)) = (&mut engine, &status) {
+                                active.reconcile_apps();
                                 if let Some(transport) = &active.system_transport {
                                     if let Ok(mut current) = state.lock() {
                                         *current = transport.status();
@@ -145,10 +170,18 @@ impl Controller {
             })
             .ok();
         Self {
+            caps,
             commands,
             events,
             worker,
         }
+    }
+    pub fn probe(&self, signature: String, config: Config, graph: Graph) {
+        let _ = self.commands.send(Command::Probe {
+            signature,
+            config,
+            graph,
+        });
     }
     pub fn restart(&self, revision: u64, config: Config, graph: Graph) -> Result<(), String> {
         self.commands

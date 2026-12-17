@@ -10,6 +10,7 @@ use windows::Win32::{
 
 #[derive(Default)]
 pub struct Report {
+    history: std::collections::VecDeque<(std::time::Instant, [u64; 4])>,
     open: bool,
     scan: Option<mpsc::Receiver<String>>,
     endpoints: String,
@@ -87,6 +88,53 @@ fn level(value: f32) -> String {
 }
 
 impl Report {
+    pub fn sample(&mut self, p: Option<&Processor>) {
+        let Some(p) = p else {
+            self.history.clear();
+            return;
+        };
+        let now = std::time::Instant::now();
+        if self
+            .history
+            .back()
+            .is_some_and(|(t, _)| now.duration_since(*t).as_millis() < 1000)
+        {
+            return;
+        }
+        let h = p.hardware.shared();
+        let drops = p
+            .windows_capture
+            .iter()
+            .chain(&p.windows_render)
+            .map(|r| u64::from(r.dropped.load(Ordering::Relaxed)))
+            .sum::<u64>()
+            + u64::from(h.from_daw.dropped.load(Ordering::Relaxed))
+            + u64::from(h.to_daw.dropped.load(Ordering::Relaxed))
+            + u64::from(p.capture_multi.dropped.load(Ordering::Relaxed))
+            + u64::from(p.loopback.dropped.load(Ordering::Relaxed));
+        let counts = [
+            p.usb_underruns.load(Ordering::Relaxed)
+                + p.capture_underruns.load(Ordering::Relaxed)
+                + p.return_underruns.load(Ordering::Relaxed),
+            drops,
+            p.overruns.load(Ordering::Relaxed),
+            p.resyncs.load(Ordering::Relaxed),
+        ];
+        if self.history.is_empty() {
+            self.history.push_back((now, [0; 4]));
+        }
+        self.history.push_back((now, counts));
+        while self.history.len() > 2 && now.duration_since(self.history[1].0).as_secs() >= 60 {
+            self.history.pop_front();
+        }
+    }
+    fn recent(&self) -> String {
+        let (Some((start, a)), Some((end, b))) = (self.history.front(), self.history.back()) else {
+            return String::new();
+        };
+        let [u, d, o, r] = std::array::from_fn(|i| b[i].saturating_sub(a[i]));
+        format!("最近 {} 秒 · DAW / Windows 欠载 {u} 次 · 硬件与系统队列丢帧 {d} · 处理超时 {o} 次 · 重新同步 {r} 次",end.duration_since(*start).as_secs().min(60))
+    }
     pub fn open(&mut self) {
         self.open = true;
         if self.scan.is_some() {
@@ -108,6 +156,7 @@ impl Report {
         processor: Option<&Processor>,
         levels: &[f32],
         graph: &mut crate::Graph,
+        locked: bool,
     ) -> bool {
         if !self.open {
             return false;
@@ -138,6 +187,7 @@ impl Report {
                     self.open();
                 }
                 if ui.button("复制报告").clicked() {
+                    let _ = writeln!(text, "\n{}", self.recent());
                     if let Some(p) = processor {
                         append_mix(&mut text, p, levels, graph);
                     }
@@ -152,9 +202,14 @@ impl Report {
                     return;
                 };
                 let mut mix = String::new();
+                ui.label(self.recent());
                 append_mix(&mut mix, p, levels, graph);
                 ui.label(mix);
                 ui.separator();
+                if locked {
+                    ui.label("直播锁定中，排查开关已禁用");
+                    ui.disable();
+                }
                 ui.label("排查重复监听：下列开关立即改变声音，可随场景保存。");
                 for slot in 0..p.overlaps.len() {
                     let (set, index, label) = if slot < p.virtual_buses {
@@ -189,6 +244,61 @@ impl Report {
 }
 
 fn append_mix(text: &mut String, p: &Processor, levels: &[f32], graph: &crate::Graph) {
+    let h = p.hardware.shared();
+    let ms = |n: usize| n as f64 * 1000.0 / p.rate as f64;
+    let period = h.engine_block.load(Ordering::Acquire) as usize;
+    let _ = writeln!(
+        text,
+        "后端输入 / 输出（{}） {:.2} / {:.2} ms",
+        if p.latency_reported.load(Ordering::Acquire) {
+            "驱动报告"
+        } else {
+            "按块长估算"
+        },
+        ms(h.input_latency.load(Ordering::Acquire) as usize),
+        ms(h.output_latency.load(Ordering::Acquire) as usize)
+    );
+    let _ = writeln!(
+        text,
+        "\nI/O · {} Hz · {} 帧（{:.2} ms/块）· 处理峰值 {} μs",
+        p.rate,
+        period,
+        ms(period),
+        p.callback_peak_us.load(Ordering::Relaxed)
+    );
+    if p.buses[0].shared().client_live() {
+        let _ = writeln!(
+            text,
+            "DAW {} 帧 · 去程排队 {:.2} ms · 回程排队 {:.2} ms",
+            h.client_buffer.load(Ordering::Acquire),
+            ms(h.to_daw.available()),
+            ms(h.from_daw.available())
+        );
+        let _ = writeln!(
+            text,
+            "回程欠载 {} 次 · 跳过 {} 帧 · 硬件队列丢帧 入 {} / 出 {}",
+            p.return_underruns.load(Ordering::Relaxed),
+            p.return_skipped.load(Ordering::Relaxed),
+            h.to_daw.dropped.load(Ordering::Relaxed),
+            h.from_daw.dropped.load(Ordering::Relaxed)
+        );
+    }
+    let _ = writeln!(
+        text,
+        "Windows 缓冲下限 {} ms · 播放欠载 {} 次 · 录音欠载 {} 次 · 排队时间不是实测往返延迟",
+        p.io_ms,
+        p.usb_underruns.load(Ordering::Relaxed),
+        p.capture_underruns.load(Ordering::Relaxed)
+    );
+    for bus in 0..p.virtual_buses {
+        let _ = writeln!(
+            text,
+            "Virtual {} 播放排队 {:.2} ms / 录音排队 {:.2} ms",
+            bus + 1,
+            ms(p.windows_capture[bus].available() as usize),
+            ms(p.windows_render[bus].available() as usize)
+        );
+    }
     let _ = writeln!(
         text,
         "\n本次引擎运行期间：削波 {} 个通道样本",

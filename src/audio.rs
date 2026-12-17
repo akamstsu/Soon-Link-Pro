@@ -589,13 +589,14 @@ impl Graph {
             // Older profiles and scenes could have no virtual channels. Add one
             // empty bus without replacing existing routing, gains or aliases.
             g.bus_count = g.bus_count.max(1);
-            if !g.valid() {
+            // Do not expand a corrupted bus count into an unbounded square matrix.
+            if g.bus_count > g.inputs.len().min(g.outputs.len()).max(LEGACY_BUSES) || !g.valid() {
                 return None;
             }
             let (ni, no) = g.counts();
             g.reconfigure(ni, no);
             g.migrate_card_names();
-            return Some(g);
+            return g.valid().then_some(g);
         }
         #[derive(Deserialize)]
         struct OldNode {
@@ -712,7 +713,7 @@ impl Graph {
             }
         }
         g.migrate_card_names();
-        Some(g)
+        g.valid().then_some(g)
     }
 }
 impl Default for Graph {
@@ -729,6 +730,7 @@ pub struct Config {
     pub output: String,
     pub rate: u32,
     pub buffer: usize,
+    pub io_ms: usize,
     pub input_pair: i32,
     pub output_pair: i32,
     pub loopback: bool,
@@ -745,6 +747,7 @@ impl Default for Config {
             output: String::new(),
             rate: DEFAULT_RATE,
             buffer: DEFAULT_BUFFER,
+            io_ms: 2,
             input_pair: 0,
             output_pair: 0,
             loopback: false,
@@ -758,9 +761,53 @@ enum Source {
     Hardware(usize),
     System(usize),
     Virtual(usize, usize),
-    App(usize, usize),
+}
+pub struct AppInput {
+    pub target: crate::process_capture::Target,
+    pub state: crate::process_capture::SharedCaptureState,
+    pub queue: Box<Ring>,
+    pub rate: u32,
+}
+fn app_inputs(g: &Graph, previous: &[Arc<AppInput>], rate: u32) -> Vec<Arc<AppInput>> {
+    g.applications
+        .iter()
+        .map(|target| {
+            previous
+                .iter()
+                .find(|a| a.target == *target)
+                .cloned()
+                .unwrap_or_else(|| {
+                    Arc::new(AppInput {
+                        target: target.clone(),
+                        state: Arc::new(Mutex::new(
+                            crate::process_capture::CaptureState::Connecting,
+                        )),
+                        queue: zero_box(),
+                        rate,
+                    })
+                })
+        })
+        .collect()
+}
+#[derive(Default)]
+struct Ramp {
+    start: Vec<f32>,
+    inputs: Vec<f32>,
+    outputs: Vec<f32>,
+    frames: usize,
+}
+impl Ramp {
+    fn value(&self, old: &[f32], idx: usize, now: f32, f: usize) -> f32 {
+        if f >= self.frames || now == 0.0 {
+            return now;
+        }
+        let from = old[idx];
+        from + (now - from) * ((f + 1) as f32 / self.frames as f32)
+    }
 }
 pub struct Plan {
+    ramp: Ramp,
+    apps: Vec<Arc<AppInput>>,
     windows_only: Vec<bool>,
     matrix_only: Vec<bool>,
     connections: Vec<(usize, usize, f32)>,
@@ -768,6 +815,18 @@ pub struct Plan {
     output_gain: Vec<f32>,
 }
 pub struct Processor {
+    input_period: AtomicU32,
+    pub failed: AtomicBool,
+    pub overruns: AtomicU64,
+    pub capture_underruns: AtomicU64,
+    pub resyncs: AtomicU64,
+    signal: Option<BlockSignal>,
+    pub latency_reported: AtomicBool,
+    pub io_ms: usize,
+    pub return_underruns: AtomicU64,
+    pub return_skipped: AtomicU64,
+    pub usb_underruns: AtomicU64,
+    pub callback_peak_us: AtomicU64,
     pub buses: Vec<Mapping>,
     pub virtual_buses: usize,
     pub hardware: HardwareMapping,
@@ -775,7 +834,7 @@ pub struct Processor {
     pub physical_outputs: usize,
     pub capture_multi: Box<FrameRing>,
     pub loopback: Box<Ring>,
-    pub applications: Vec<Box<Ring>>,
+
     pub windows_capture: Vec<Box<Ring>>,
     pub windows_render: Vec<Box<Ring>>,
     pub windows_render_enabled: Vec<AtomicBool>,
@@ -827,7 +886,14 @@ impl Processor {
         h.output_channels.store(no as u32, Ordering::Release);
         h.virtual_buses.store(g.bus_count as u32, Ordering::Release);
         h.engine_frames.store(0, Ordering::Release);
+        h.to_daw.dropped.store(0, Ordering::Relaxed);
+        h.from_daw.dropped.store(0, Ordering::Relaxed);
         h.client_buffer.store(c.buffer as u32, Ordering::Release);
+        h.engine_block.store(c.buffer as u32, Ordering::Release);
+        h.safety_blocks
+            .store(u32::from(c.io_ms >= 8), Ordering::Release);
+        h.input_latency.store(c.buffer as u32, Ordering::Release);
+        h.output_latency.store(c.buffer as u32, Ordering::Release);
         h.from_daw.discard();
         let pid = std::process::id();
         for b in &buses {
@@ -849,17 +915,8 @@ impl Processor {
                     p[2].parse().map_err(|_| "通道无效")?,
                 )
             } else {
-                let (slot, ch) = g
-                    .applications
-                    .iter()
-                    .enumerate()
-                    .find_map(|(i, a)| {
-                        (0..2)
-                            .find(|c| app_key(&a.exe, *c) == n.key)
-                            .map(|c| (i, c))
-                    })
-                    .ok_or("应用端口无效")?;
-                Source::App(slot, ch)
+                // Reconfigure always appends the dynamic application pairs last.
+                break;
             };
             sources.push(source);
         }
@@ -879,8 +936,21 @@ impl Processor {
                 }
             })
             .collect();
-        let initial = Plan::silent(g.bus_count, no, g.inputs.len(), g.outputs.len());
+        let initial = Plan::silent(g.bus_count, no, sources.len(), g.outputs.len());
+        let capacity = sources.len() + 2 * MAX_APPLICATIONS;
         let p = Arc::new(Self {
+            signal: BlockSignal::open(pid, true),
+            input_period: AtomicU32::new(0),
+            failed: AtomicBool::new(false),
+            overruns: AtomicU64::new(0),
+            capture_underruns: AtomicU64::new(0),
+            resyncs: AtomicU64::new(0),
+            latency_reported: AtomicBool::new(false),
+            io_ms: c.io_ms.clamp(2, 8),
+            return_underruns: AtomicU64::new(0),
+            return_skipped: AtomicU64::new(0),
+            usb_underruns: AtomicU64::new(0),
+            callback_peak_us: AtomicU64::new(0),
             buses,
             virtual_buses: g.bus_count,
             hardware,
@@ -888,7 +958,7 @@ impl Processor {
             physical_outputs: no,
             capture_multi: zero_box(),
             loopback: zero_box(),
-            applications: g.applications.iter().map(|_| zero_box()).collect(),
+
             windows_capture: (0..g.bus_count).map(|_| zero_box()).collect(),
             windows_render: (0..g.bus_count).map(|_| zero_box()).collect(),
             windows_render_enabled: (0..g.bus_count).map(|_| AtomicBool::new(false)).collect(),
@@ -900,7 +970,7 @@ impl Processor {
             active: AtomicBool::new(true),
             sources,
             output_ports,
-            peaks: (0..g.inputs.len() + g.outputs.len())
+            peaks: (0..capacity + g.outputs.len())
                 .map(|_| AtomicU32::new(0))
                 .collect(),
             plan: Mutex::new(Arc::new(initial)),
@@ -917,14 +987,49 @@ impl Processor {
         });
         Ok(p)
     }
-    pub fn sync(&self, g: &Graph, panic: bool) {
-        self.publish(Arc::new(Plan::from_graph(g, panic)));
+    pub fn app_state(&self, slot: usize) -> Option<crate::process_capture::CaptureState> {
+        let plan = self.plan();
+        let state = plan.apps.get(slot)?.state.try_lock().ok()?.clone();
+        Some(state)
+    }
+    pub fn sync(
+        &self,
+        g: &Graph,
+        panic: bool,
+        active: Option<&std::collections::BTreeSet<(usize, usize)>>,
+    ) {
+        let current = self.plan();
+        let mut next = Plan::build(g, panic, active);
+        if !panic
+            && current.input_gain.len() == next.input_gain.len()
+            && current.output_gain.len() == next.output_gain.len()
+        {
+            next.ramp = Ramp {
+                frames: self.rate as usize / 500,
+                inputs: current.input_gain.clone(),
+                outputs: current.output_gain.clone(),
+                start: next
+                    .connections
+                    .iter()
+                    .map(|&(i, o, _)| {
+                        current
+                            .connections
+                            .binary_search_by_key(&(i, o), |&(a, b, _)| (a, b))
+                            .map_or(0.0, |idx| current.connections[idx].2)
+                    })
+                    .collect(),
+            };
+        }
+        next.apps = app_inputs(g, &current.apps, self.rate);
+        self.publish(Arc::new(next));
     }
 }
 impl Plan {
     // Only the UI may arm a matching revision, after reconciling pending edits.
     fn silent(buses: usize, physical: usize, inputs: usize, outputs: usize) -> Self {
         Self {
+            ramp: Ramp::default(),
+            apps: Vec::new(),
             windows_only: vec![true; buses],
             matrix_only: vec![true; physical],
             connections: Vec::new(),
@@ -933,20 +1038,40 @@ impl Plan {
         }
     }
 
+    #[cfg(test)]
     fn from_graph(g: &Graph, panic: bool) -> Self {
+        Self::build(g, panic, None)
+    }
+    fn build(
+        g: &Graph,
+        panic: bool,
+        active: Option<&std::collections::BTreeSet<(usize, usize)>>,
+    ) -> Self {
         let node_gain = |n: &Node| if n.mute { 0.0 } else { gain(n.fader) };
         let mut connections = Vec::new();
-        for (i, row) in g.routes.iter().enumerate() {
-            for (o, r) in row.iter().enumerate() {
-                if r.on && !r.mute && !panic {
-                    let v = node_gain(&g.inputs[i]) * gain(r.fader) * node_gain(&g.outputs[o]);
-                    if v != 0.0 {
-                        connections.push((i, o, v));
-                    }
+        let mut include = |i: usize, o: usize| {
+            let r = g.routes[i][o];
+            if r.on && !r.mute && !panic {
+                let v = node_gain(&g.inputs[i]) * gain(r.fader) * node_gain(&g.outputs[o]);
+                if v != 0.0 {
+                    connections.push((i, o, v));
+                }
+            }
+        };
+        if let Some(keys) = active {
+            for &(i, o) in keys {
+                include(i, o);
+            }
+        } else {
+            for (i, row) in g.routes.iter().enumerate() {
+                for o in 0..row.len() {
+                    include(i, o);
                 }
             }
         }
         Self {
+            ramp: Ramp::default(),
+            apps: Vec::new(),
             windows_only: (0..g.bus_count)
                 .map(|b| g.windows_only.contains(&b))
                 .collect(),
@@ -986,56 +1111,139 @@ impl Processor {
     pub fn plan(&self) -> Arc<Plan> {
         self.plan.lock().unwrap().clone()
     }
-    fn update_plan(&self, plan: &mut Arc<Plan>) {
+    fn update_plan(&self, plan: &mut Arc<Plan>, scratch: &mut FrameScratch) {
         if let Ok(p) = self.plan.try_lock() {
             if !Arc::ptr_eq(plan, &p) {
                 *plan = p.clone();
+                scratch.ramp_frame = 0;
             }
         }
     }
-    fn begin(&self, scratch: &mut FrameScratch) {
+    fn begin(&self, scratch: &mut FrameScratch, frames: usize) {
+        scratch.block = frames;
+        scratch.started = std::time::Instant::now();
+        let h = self.hardware.shared();
+        if h.engine_block.load(Ordering::Relaxed) != frames as u32 {
+            if !self.latency_reported.load(Ordering::Acquire) {
+                h.input_latency.store(frames as u32, Ordering::Release);
+                h.output_latency.store(frames as u32, Ordering::Release);
+            }
+            h.engine_block.store(frames as u32, Ordering::Release);
+        }
         scratch.peaks.fill(0.0);
         scratch.mix_peaks.fill(0.0);
         scratch.overlaps.fill(false);
         scratch.processed_frames = 0;
         scratch.clips = 0;
+        let backlog = self.loopback.available() as usize;
+        let target = frames.max(self.rate as usize / 50);
+        if backlog > target + self.rate as usize / 100 {
+            self.loopback.skip(backlog - target);
+            self.resyncs.fetch_add(1, Ordering::Relaxed);
+        }
+        let read = self
+            .loopback
+            .pop_frames(frames, |f, v| scratch.system[f] = v);
+        scratch.system[read..frames].fill([0.0; 2]);
         let now = clock_ms();
         for b in &self.buses {
-            b.shared().heartbeat.store(now, Ordering::Release);
+            if self.active.load(Ordering::Acquire) {
+                b.shared().heartbeat.store(now, Ordering::Release);
+            }
         }
         for b in 0..self.virtual_buses {
+            scratch.windows_readers[b].set_block(frames);
+            scratch.windows_active[b] =
+                self.windows_capture[b].available() != 0 || scratch.windows_readers[b].active();
             if now.saturating_sub(self.windows_render_heartbeat[b].load(Ordering::Relaxed)) > 200 {
                 self.windows_render_enabled[b].store(false, Ordering::Release);
             }
             scratch.windows_render_enabled[b] =
                 self.windows_render_enabled[b].load(Ordering::Relaxed);
         }
-        for b in 0..self.buses.len() {
-            let live = self.buses[b].shared().client_live();
-            let previous = std::mem::replace(&mut scratch.asio_clients[b], live);
-            if live && !previous {
-                if b == 0 {
-                    self.hardware.shared().from_daw.discard();
-                    scratch.hardware_armed = false;
-                }
-                self.buses[b].shared().to_engine.discard();
-                if let Some(reader) = scratch.asio_readers.get_mut(b) {
-                    reader.reset();
-                }
+        let epoch = h.client_epoch.load(Ordering::Acquire);
+        let live =
+            self.buses[0].shared().client_live() && (scratch.client || scratch.epoch != epoch);
+        if live && scratch.epoch != epoch {
+            h.from_daw.discard();
+            for bus in &self.buses {
+                bus.shared().to_engine.discard();
             }
+            scratch.gate = ReturnGate::default();
+            scratch.epoch = epoch;
+            h.client_start
+                .store(self.frames.load(Ordering::Relaxed), Ordering::Relaxed);
+            h.accepted_epoch.store(epoch, Ordering::Release);
+        }
+        scratch.client = live;
+        let before = scratch.gate.underruns;
+        scratch.read_daw = live
+            && scratch.gate.begin(
+                h.from_daw.available(),
+                frames,
+                h.client_buffer.load(Ordering::Acquire) as usize,
+                h.safety_blocks.load(Ordering::Relaxed) as usize,
+            );
+        if before != scratch.gate.underruns {
+            self.return_underruns.fetch_add(1, Ordering::Relaxed);
+        }
+        if scratch.read_daw && scratch.gate.skipped != 0 {
+            let skip = scratch.gate.skipped;
+            h.from_daw.skip(skip);
+            for bus in &self.buses {
+                bus.shared().to_engine.skip(skip);
+            }
+            self.return_skipped
+                .fetch_add(skip as u64, Ordering::Relaxed);
+        }
+        if scratch.read_daw {
+            let n = self.physical_outputs;
+            for (bus, m) in self.buses.iter().enumerate() {
+                m.shared()
+                    .to_engine
+                    .pop_frames(frames, |f, v| scratch.virtual_return[bus * frames + f] = v);
+            }
+            h.from_daw.pop_block(frames, n, |f, row| {
+                scratch.daw_out[f * n..(f + 1) * n].copy_from_slice(row)
+            });
         }
     }
     fn frame(&self, physical: &[f32], output: &mut [f32], plan: &Plan, scratch: &mut FrameScratch) {
-        let system = self.loopback.pop().unwrap_or([0.0; 2]);
-        for (i, ring) in self.applications.iter().enumerate() {
-            scratch.apps[i] = ring.pop().unwrap_or([0.0; 2]);
+        let f = scratch.processed_frames as usize;
+        let system = scratch.system[f];
+        for (slot, app) in plan.apps.iter().enumerate() {
+            let i = self.sources.len() + slot * 2;
+            if scratch.processed_frames == 0 {
+                let queued = app.queue.available() as usize;
+                let target = (self.rate as usize / 50).max(scratch.block);
+                if queued > target + self.rate as usize / 100 {
+                    app.queue.skip(queued - target);
+                    self.resyncs.fetch_add(1, Ordering::Relaxed);
+                }
+                let block =
+                    &mut scratch.app_audio[slot * scratch.block..(slot + 1) * scratch.block];
+                let read = app.queue.pop_frames(block.len(), |idx, v| block[idx] = v);
+                block[read..].fill([0.0; 2]);
+            }
+            for (ch, v) in scratch.app_audio[slot * scratch.block + f]
+                .into_iter()
+                .enumerate()
+            {
+                let v = if v.is_finite() { v } else { 0.0 };
+                scratch.sources[i + ch] = v;
+                scratch.peaks[i + ch] = scratch.peaks[i + ch].max(v.abs());
+            }
         }
-        let client = scratch.asio_clients[0];
+        let client = scratch.client;
         for bus in 0..self.virtual_buses {
             // Reader state belongs exclusively to this output callback.
-            let windows = scratch.windows_readers[bus].next(&self.windows_capture[bus]);
-            let asio = if client {
-                scratch.asio_readers[bus].next(&self.buses[bus].shared().to_engine)
+            let windows = if scratch.windows_active[bus] {
+                scratch.windows_readers[bus].next(&self.windows_capture[bus])
+            } else {
+                [0.0; 2]
+            };
+            let asio = if scratch.read_daw {
+                scratch.virtual_return[bus * scratch.block + f]
             } else {
                 [0.0; 2]
             };
@@ -1047,47 +1255,50 @@ impl Processor {
                 [windows[0] + asio[0], windows[1] + asio[1]]
             };
         }
-        let h = self.hardware.shared();
-        let mut direct = [0.0; MAX_HARDWARE_CHANNELS];
-        if client {
-            let threshold = (h.client_buffer.load(Ordering::Relaxed) as usize * 2)
-                .min(HARDWARE_CAPACITY)
-                .max(2);
-            if !scratch.hardware_armed && h.from_daw.available() >= threshold {
-                scratch.hardware_armed = true;
-            }
-            if scratch.hardware_armed && !h.from_daw.pop(&mut direct[..self.physical_outputs]) {
-                scratch.hardware_armed = false;
-            }
-        } else {
-            scratch.hardware_armed = false;
-            h.from_daw.discard();
-        }
-        let mut daw_hardware = [0.0; MAX_HARDWARE_CHANNELS];
         for (i, source) in self.sources.iter().enumerate() {
             let value = match *source {
                 Source::Hardware(ch) => physical.get(ch).copied().unwrap_or(0.0),
                 Source::System(ch) => system[ch],
                 Source::Virtual(bus, ch) => scratch.virtuals[bus][ch],
-                Source::App(slot, ch) => scratch.apps[slot][ch],
             };
             let value = if value.is_finite() { value } else { 0.0 };
             scratch.sources[i] = value;
             scratch.peaks[i] = scratch.peaks[i].max(value.abs());
             if let Source::Hardware(ch) = source {
-                daw_hardware[*ch] = value * plan.input_gain[i];
+                if client {
+                    scratch.daw_in[f * self.physical_inputs + *ch] = value
+                        * plan.ramp.value(
+                            &plan.ramp.inputs,
+                            i,
+                            plan.input_gain[i],
+                            scratch.ramp_frame,
+                        );
+                }
             }
         }
         scratch.mixed.fill(0.0);
-        for &(i, o, gain) in &plan.connections {
+        for (idx, &(i, o, gain)) in plan.connections.iter().enumerate() {
+            let gain = plan
+                .ramp
+                .value(&plan.ramp.start, idx, gain, scratch.ramp_frame);
             scratch.mixed[o] += scratch.sources[i] * gain;
         }
-        scratch.sends.fill([0.0; 2]);
+
         output.fill(0.0);
         for (o, &(kind, a, b)) in self.output_ports.iter().enumerate() {
             let value = scratch.mixed[o]
                 + if kind == 0 {
-                    let daw = direct[a] * plan.output_gain[o];
+                    let daw = if scratch.read_daw {
+                        scratch.daw_out[f * self.physical_outputs + a]
+                            * plan.ramp.value(
+                                &plan.ramp.outputs,
+                                o,
+                                plan.output_gain[o],
+                                scratch.ramp_frame,
+                            )
+                    } else {
+                        0.0
+                    };
                     scratch.observe(self.virtual_buses + a, scratch.mixed[o], daw);
                     if plan.matrix_only[a] {
                         0.0
@@ -1104,29 +1315,66 @@ impl Processor {
             if kind == 0 {
                 output[a] = value.clamp(-1.0, 1.0);
             } else {
-                scratch.sends[a][b] = value.clamp(-1.0, 1.0);
+                scratch.sends[a * scratch.block + f][b] = value.clamp(-1.0, 1.0);
             }
-            let peak_index = self.sources.len() + o;
+            let peak_index = self.sources.len() + 2 * MAX_APPLICATIONS + o;
             scratch.peaks[peak_index] = scratch.peaks[peak_index].max(value.abs());
         }
-        if client && self.physical_inputs > 0 {
-            h.to_daw.push(&daw_hardware[..self.physical_inputs]);
-        }
-        for bus in 0..self.virtual_buses {
-            if client {
-                self.buses[bus]
-                    .shared()
-                    .to_client
-                    .push_limited(scratch.sends[bus], (self.rate as usize / 20).min(CAPACITY));
-            }
-            if scratch.windows_render_enabled[bus] {
-                self.windows_render[bus].push(scratch.sends[bus]);
-            }
-        }
+        scratch.ramp_frame = scratch.ramp_frame.saturating_add(1);
         scratch.processed_frames += 1;
     }
 
     fn finish(&self, scratch: &FrameScratch) {
+        let count = scratch.block;
+        let h = self.hardware.shared();
+        if scratch.client && h.client_epoch.load(Ordering::Acquire) == scratch.epoch {
+            let n = self.physical_inputs;
+            // Admit the complete physical and virtual block or none of it.
+            if self
+                .buses
+                .iter()
+                .all(|m| m.shared().to_client.available() as usize + count <= HARDWARE_CAPACITY)
+            {
+                h.to_daw.push_block(count, n, |f, row| {
+                    if f == 0 {
+                        for (bus, m) in self.buses.iter().enumerate() {
+                            m.shared().to_client.push_frames_limited(
+                                scratch.sends[bus * count..(bus + 1) * count]
+                                    .iter()
+                                    .copied(),
+                                HARDWARE_CAPACITY,
+                            );
+                        }
+                    }
+                    row.copy_from_slice(&scratch.daw_in[f * n..(f + 1) * n]);
+                });
+            } else {
+                h.to_daw.dropped.fetch_add(count as u32, Ordering::Relaxed);
+            }
+        }
+        // Wake the host as soon as its samples are ready, before updating meters.
+        let frames = self
+            .frames
+            .fetch_add(scratch.processed_frames, Ordering::Relaxed)
+            + scratch.processed_frames;
+        self.hardware
+            .shared()
+            .engine_frames
+            .store(frames, Ordering::Release);
+        if scratch.client {
+            if let Some(signal) = &self.signal {
+                signal.notify();
+            }
+        }
+        for (bus, enabled) in scratch.windows_render_enabled.iter().enumerate() {
+            if *enabled {
+                self.windows_render[bus].push_frames(
+                    scratch.sends[bus * count..(bus + 1) * count]
+                        .iter()
+                        .copied(),
+                );
+            }
+        }
         for (meter, peak) in self.mix_peaks.iter().zip(&scratch.mix_peaks) {
             if *peak > 0.0 {
                 meter.fetch_max(peak.to_bits(), Ordering::Relaxed);
@@ -1147,14 +1395,23 @@ impl Processor {
         if scratch.clips > 0 {
             self.clips.fetch_add(scratch.clips, Ordering::Relaxed);
         }
-        let frames = self
-            .frames
-            .fetch_add(scratch.processed_frames, Ordering::Relaxed)
-            + scratch.processed_frames;
-        self.hardware
-            .shared()
-            .engine_frames
-            .store(frames, Ordering::Release);
+        if scratch.started.elapsed().as_nanos() * self.rate as u128
+            > scratch.processed_frames as u128 * 1_000_000_000
+        {
+            self.overruns.fetch_add(1, Ordering::Relaxed);
+        }
+        self.callback_peak_us.fetch_max(
+            scratch.started.elapsed().as_micros() as u64,
+            Ordering::Relaxed,
+        );
+        self.usb_underruns.store(
+            scratch
+                .windows_readers
+                .iter()
+                .map(|r| r.underruns as u64)
+                .sum(),
+            Ordering::Relaxed,
+        );
     }
     fn peak(&self, i: usize, v: f32) {
         let _ = self.peaks[i].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
@@ -1162,17 +1419,15 @@ impl Processor {
         });
     }
     pub fn take_peaks(&self) -> Vec<f32> {
-        self.peaks
+        let used = self.plan().apps.len() * 2 + self.sources.len();
+        self.peaks[..used]
             .iter()
+            .chain(&self.peaks[self.sources.len() + 2 * MAX_APPLICATIONS..])
             .map(|p| f32::from_bits(p.swap(0, Ordering::Relaxed)))
             .collect()
     }
-    fn fault(&self, e: cpal::StreamError) {
-        if let Ok(mut errors) = self.errors.try_lock() {
-            if errors.len() < 8 {
-                errors.push(e.to_string());
-            }
-        }
+    fn fault(&self, _: cpal::StreamError) {
+        self.failed.store(true, Ordering::Release);
     }
 }
 impl Processor {
@@ -1198,14 +1453,88 @@ impl Drop for Processor {
     }
 }
 
+// All physical input channels share one fractional cursor, even when the
+// capture and render devices run on different clocks.
+struct InputClock {
+    previous: [f32; MAX_HARDWARE_CHANNELS],
+    current: [f32; MAX_HARDWARE_CHANNELS],
+    phase: f64,
+    step: f64,
+    ready: bool,
+}
+impl Default for InputClock {
+    fn default() -> Self {
+        Self {
+            previous: [0.0; MAX_HARDWARE_CHANNELS],
+            current: [0.0; MAX_HARDWARE_CHANNELS],
+            phase: 0.0,
+            step: 1.0,
+            ready: false,
+        }
+    }
+}
+impl InputClock {
+    fn begin(
+        &mut self,
+        ring: &FrameRing,
+        n: usize,
+        input: usize,
+        output: usize,
+        rate: u32,
+    ) -> bool {
+        let target = (input.max(output).max(1) + (rate as usize / 1000).min(128)).min(MAX_BUFFER);
+        let queued = ring.available();
+        let mut reset = false;
+        if queued > target + (rate as usize / 50).max(target) {
+            ring.skip(queued - target);
+            self.ready = false;
+            reset = true;
+        }
+        if !self.ready && queued >= target && ring.pop(&mut self.current[..n]) {
+            self.ready = true;
+            self.phase = 0.0;
+            self.step = 1.0;
+            self.previous = self.current;
+        }
+        if self.ready {
+            let deviation = ring.available() as f64 + 1.0 - target as f64;
+            let desired = 1.0 + (deviation / rate as f64 * 0.25).clamp(-0.005, 0.005);
+            self.step += (desired - self.step) * (output as f64 / rate as f64 * 5.0).min(1.0);
+        }
+        reset
+    }
+    fn next(&mut self, ring: &FrameRing, out: &mut [f32]) {
+        if !self.ready {
+            out.fill(0.0);
+            return;
+        }
+        while self.phase >= 1.0 {
+            self.phase -= 1.0;
+            let n = out.len();
+            self.previous[..n].copy_from_slice(&self.current[..n]);
+            if !ring.pop(&mut self.current[..n]) {
+                self.ready = false;
+                out.fill(0.0);
+                return;
+            }
+        }
+        for (i, v) in out.iter_mut().enumerate() {
+            *v = self.previous[i] + (self.current[i] - self.previous[i]) * self.phase as f32;
+        }
+        self.phase += self.step;
+    }
+}
 struct FrameScratch {
+    system: Vec<[f32; 2]>,
     mix_peaks: Vec<f32>,
     overlaps: Vec<bool>,
     windows_readers: Vec<AdaptiveReader>,
-    asio_readers: Vec<AdaptiveReader>,
-    asio_clients: Vec<bool>,
+    started: std::time::Instant,
+    gate: ReturnGate,
+    client: bool,
+    epoch: u32,
+    read_daw: bool,
     windows_render_enabled: Vec<bool>,
-    hardware_armed: bool,
     peaks: Vec<f32>,
     processed_frames: u64,
     clips: u64,
@@ -1213,7 +1542,13 @@ struct FrameScratch {
     mixed: Vec<f32>,
     virtuals: Vec<[f32; 2]>,
     sends: Vec<[f32; 2]>,
-    apps: Vec<[f32; 2]>,
+    ramp_frame: usize,
+    block: usize,
+    daw_in: Vec<f32>,
+    daw_out: Vec<f32>,
+    virtual_return: Vec<[f32; 2]>,
+    app_audio: Vec<[f32; 2]>,
+    windows_active: Vec<bool>,
 }
 impl FrameScratch {
     fn observe(&mut self, slot: usize, a: f32, b: f32) {
@@ -1225,25 +1560,32 @@ impl FrameScratch {
 
     fn new(p: &Processor) -> Self {
         Self {
+            system: vec![[0.0; 2]; MAX_BUFFER],
             mix_peaks: vec![0.0; p.mix_peaks.len()],
             overlaps: vec![false; p.overlaps.len()],
             windows_readers: (0..p.virtual_buses)
-                .map(|_| AdaptiveReader::new(p.rate, p.buffer))
+                .map(|_| AdaptiveReader::new(p.rate, p.buffer, p.io_ms))
                 .collect(),
-            asio_readers: (0..p.virtual_buses)
-                .map(|_| AdaptiveReader::new(p.rate, p.buffer))
-                .collect(),
-            asio_clients: vec![false; p.virtual_buses.max(1)],
+            started: std::time::Instant::now(),
+            gate: ReturnGate::default(),
+            client: false,
+            epoch: p.hardware.shared().client_epoch.load(Ordering::Acquire),
+            read_daw: false,
             windows_render_enabled: vec![false; p.virtual_buses],
-            hardware_armed: false,
             peaks: vec![0.0; p.peaks.len()],
             processed_frames: 0,
             clips: 0,
-            sources: vec![0.0; p.sources.len()],
+            sources: vec![0.0; p.sources.len() + 2 * MAX_APPLICATIONS],
             mixed: vec![0.0; p.output_ports.len()],
             virtuals: vec![[0.0; 2]; p.virtual_buses],
-            sends: vec![[0.0; 2]; p.virtual_buses],
-            apps: vec![[0.0; 2]; p.applications.len()],
+            sends: vec![[0.0; 2]; p.virtual_buses * MAX_BUFFER],
+            ramp_frame: 0,
+            block: 0,
+            daw_in: vec![0.0; p.physical_inputs * MAX_BUFFER],
+            daw_out: vec![0.0; p.physical_outputs * MAX_BUFFER],
+            virtual_return: vec![[0.0; 2]; p.virtual_buses * MAX_BUFFER],
+            app_audio: vec![[0.0; 2]; MAX_APPLICATIONS * MAX_BUFFER],
+            windows_active: vec![false; p.virtual_buses],
         }
     }
 }
@@ -1270,11 +1612,11 @@ unsafe extern "C" fn switch(index: i32, _: i32) {
     }
     if let Ok(mut state) = NATIVE.try_lock() {
         if let Some(s) = state.as_mut() {
-            s.processor.update_plan(&mut s.plan);
-            s.processor.begin(&mut s.scratch);
+            s.processor.update_plan(&mut s.plan, &mut s.scratch);
+            s.processor.begin(&mut s.scratch, s.frames);
+            let mut input = [0.0; MAX_HARDWARE_CHANNELS];
+            let mut out = [0.0; MAX_HARDWARE_CHANNELS];
             for f in 0..s.frames {
-                let mut input = [0.0; MAX_HARDWARE_CHANNELS];
-                let mut out = [0.0; MAX_HARDWARE_CHANNELS];
                 for (b, t) in s.buffers.iter().zip(&s.types) {
                     if b.input != 0 {
                         input[b.channel as usize] =
@@ -1333,7 +1675,7 @@ unsafe extern "C" fn message(selector: i32, value: i32, _: *mut c_void, _: *mut 
 pub struct Engine {
     native: Option<Asio>,
     streams: Vec<cpal::Stream>,
-    app_captures: Vec<crate::process_capture::ProcessCapture>,
+    app_captures: Vec<(Arc<AppInput>, crate::process_capture::ProcessCapture)>,
     pub system_transport: Option<crate::usb_audio::Transport>,
     pub processor: Arc<Processor>,
     pub description: String,
@@ -1363,19 +1705,25 @@ impl Drop for Engine {
             .shared()
             .generation
             .store(0, Ordering::Release);
-        for capture in &self.app_captures {
+        for (_, capture) in &self.app_captures {
             capture.request_stop();
         }
-        self.system_transport = None;
-        self.app_captures.clear();
         self.streams.clear();
-        if let Some(d) = self.native.take() {
-            d.stop();
+        if let Some(mut d) = self.native.take() {
+            d.dispose();
             if let Ok(mut n) = NATIVE.lock() {
                 *n = None;
             }
             drop(d);
         }
+        // A callback already in flight at deactivate() may have refreshed this lease.
+        for b in &self.processor.buses {
+            if b.shared().engine_owner.load(Ordering::Acquire) == 0 {
+                b.shared().heartbeat.store(0, Ordering::Release);
+            }
+        }
+        self.app_captures.clear();
+        self.system_transport = None;
     }
 }
 pub fn wasapi_devices() -> (Vec<String>, Vec<String>) {
@@ -1468,18 +1816,27 @@ fn input_stream(
                 &cfg,
                 move |data: &[$t], _: &cpal::InputCallbackInfo| {
                     use cpal::Sample;
-                    for f in data.chunks_exact(channels) {
+                    for block in data.chunks(channels * MAX_BUFFER) {
                         if loopback {
-                            p.loopback.push([
-                                f[0].to_sample::<f32>(),
-                                f[if channels > 1 { 1 } else { 0 }].to_sample::<f32>(),
-                            ]);
+                            p.loopback
+                                .push_frames(block.chunks_exact(channels).map(|f| {
+                                    [
+                                        f[0].to_sample::<f32>(),
+                                        f[usize::from(channels > 1)].to_sample::<f32>(),
+                                    ]
+                                }));
                         } else {
-                            let mut frame = [0.0; MAX_HARDWARE_CHANNELS];
-                            for (c, v) in f.iter().enumerate() {
-                                frame[c] = v.to_sample::<f32>();
-                            }
-                            p.capture_multi.push(&frame[..channels]);
+                            p.input_period
+                                .store((block.len() / channels) as u32, Ordering::Relaxed);
+                            p.capture_multi.push_block(
+                                block.len() / channels,
+                                channels,
+                                |f, row| {
+                                    for (dst, src) in row.iter_mut().zip(&block[f * channels..]) {
+                                        *dst = src.to_sample::<f32>();
+                                    }
+                                },
+                            );
                         }
                     }
                 },
@@ -1497,14 +1854,22 @@ fn input_stream(
     .map_err(|e| e.to_string())
 }
 impl Engine {
-    pub fn app_capture_states(&self) -> Vec<crate::process_capture::SharedCaptureState> {
+    // Only the control thread creates/joins capture workers. The plan owns
+    // each queue by identity, so a removed app can never feed its successor.
+    pub fn reconcile_apps(&mut self) {
+        let plan = self.processor.plan();
         self.app_captures
-            .iter()
-            .map(|capture| capture.state.clone())
-            .collect()
+            .retain(|(old, _)| plan.apps.iter().any(|a| Arc::ptr_eq(old, a)));
+        for (slot, a) in plan.apps.iter().enumerate() {
+            if !self.app_captures.iter().any(|(old, _)| Arc::ptr_eq(old, a)) {
+                self.app_captures.push((
+                    a.clone(),
+                    crate::process_capture::ProcessCapture::start(&a.target, a.clone(), slot),
+                ));
+            }
+        }
     }
-
-    pub fn start(c: &Config, g: &mut Graph) -> Result<Self, String> {
+    pub fn start(c: &Config, g: &mut Graph, self_caps: &Capabilities) -> Result<Self, String> {
         if g.bus_count == 0 {
             g.bus_count = 1;
             let (ni, no) = g.counts();
@@ -1516,9 +1881,6 @@ impl Engine {
         if Mapping::open(0)?.shared().engine_live() {
             return Err("请先停止另一个 Soon Link Pro 音频引擎".into());
         }
-        if c.virtual_devices && g.bus_count > 0 && usbip_audio::usbip_exe::find().is_none() {
-            return Err(crate::usb_audio::driver_status());
-        }
         let mut engine = if c.backend == 1 {
             let d = asio::devices()
                 .into_iter()
@@ -1528,7 +1890,7 @@ impl Engine {
                         && !d.name.starts_with("Patchbay ASIO")
                 })
                 .ok_or("请选择实体 ASIO 声卡")?;
-            let a = Asio::open(&d)?;
+            let mut a = Asio::open(&d)?;
             let (ni, no) = a.channels()?;
             if ni < 0
                 || no < 1
@@ -1542,17 +1904,8 @@ impl Engine {
                 return Err("声卡采样率未切换成功".into());
             }
             let (min, max, pref, gran) = a.sizes()?;
-            let size = c.buffer as i32;
-            if !(size >= min
-                && size <= max
-                && if gran == -1 {
-                    size.is_positive() && (size as u32).is_power_of_two()
-                } else if gran > 0 {
-                    (size - min) % gran == 0
-                } else {
-                    size == pref
-                })
-            {
+            *self_caps.lock().unwrap() = Some((d.name.clone(), (min, max, pref, gran)));
+            if !valid_buffer(c.buffer, (min, max, pref, gran)) {
                 return Err(format!(
                     "声卡缓冲要求 {min}–{max}，建议 {pref} 帧，步进 {gran}"
                 ));
@@ -1588,13 +1941,19 @@ impl Engine {
             a.create(
                 &mut buffers,
                 c.buffer,
-                &Callbacks {
+                Callbacks {
                     switch: Some(switch),
                     rate_changed: Some(changed),
                     message: Some(message),
                     time_switch: None,
                 },
             )?;
+            if let Some((input, output)) = a.latencies() {
+                let h = p.hardware.shared();
+                h.input_latency.store(input, Ordering::Release);
+                h.output_latency.store(output, Ordering::Release);
+                p.latency_reported.store(true, Ordering::Release);
+            }
             *NATIVE.lock().map_err(|e| e.to_string())? = Some(NativeState {
                 scratch: FrameScratch::new(&p),
                 plan: p.plan(),
@@ -1608,6 +1967,7 @@ impl Engine {
                 .generation
                 .store(clock_ms().max(1), Ordering::Release);
             if let Err(e) = a.start() {
+                a.dispose();
                 *NATIVE.lock().unwrap() = None;
                 return Err(e);
             }
@@ -1662,24 +2022,40 @@ impl Engine {
             let err = move |e| ep.fault(e);
             let mut plan = p.plan();
             let mut scratch = FrameScratch::new(&p);
+            let mut input_clock = InputClock::default();
             macro_rules! build {
                 ($t:ty) => {
                     output.build_output_stream(
                         &cfg,
                         move |data: &mut [$t], _: &cpal::OutputCallbackInfo| {
                             use cpal::Sample;
-                            pp.update_plan(&mut plan);
-                            pp.begin(&mut scratch);
-                            for f in data.chunks_exact_mut(no) {
+                            pp.update_plan(&mut plan, &mut scratch);
+                            for block in data.chunks_mut(no * bridge::MAX_BUFFER) {
+                                pp.begin(&mut scratch, block.len() / no);
                                 let mut input = [0.0; MAX_HARDWARE_CHANNELS];
-                                pp.capture_multi.pop(&mut input[..ni]);
                                 let mut out = [0.0; MAX_HARDWARE_CHANNELS];
-                                pp.frame(&input[..ni], &mut out[..no], &plan, &mut scratch);
-                                for (c, v) in f.iter_mut().enumerate() {
-                                    *v = out[c].to_sample::<$t>();
+                                if ni > 0
+                                    && input_clock.begin(
+                                        &pp.capture_multi,
+                                        ni,
+                                        pp.input_period.load(Ordering::Relaxed) as usize,
+                                        scratch.block,
+                                        pp.rate,
+                                    )
+                                {
+                                    pp.resyncs.fetch_add(1, Ordering::Relaxed);
                                 }
+                                for f in block.chunks_exact_mut(no) {
+                                    if ni > 0 {
+                                        input_clock.next(&pp.capture_multi, &mut input[..ni]);
+                                    }
+                                    pp.frame(&input[..ni], &mut out[..no], &plan, &mut scratch);
+                                    for (c, v) in f.iter_mut().enumerate() {
+                                        *v = out[c].to_sample::<$t>();
+                                    }
+                                }
+                                pp.finish(&scratch);
                             }
-                            pp.finish(&scratch);
                         },
                         err,
                         None,
@@ -1730,18 +2106,6 @@ impl Engine {
                 }
             }
         }
-        engine.app_captures = g
-            .applications
-            .iter()
-            .enumerate()
-            .map(|(slot, target)| {
-                crate::process_capture::ProcessCapture::start(
-                    target,
-                    engine.processor.clone(),
-                    slot,
-                )
-            })
-            .collect();
         Ok(engine)
     }
 }
@@ -1793,7 +2157,22 @@ fn asio_channel_names(
         })
         .collect()
 }
-pub fn refresh_hardware(c: &Config, g: &mut Graph) -> Result<(), String> {
+pub type Limits = (i32, i32, i32, i32);
+pub type Capabilities = Arc<Mutex<Option<(String, Limits)>>>;
+pub fn valid_buffer(frames: usize, (min, max, pref, gran): Limits) -> bool {
+    if !(1..=MAX_BUFFER).contains(&frames) || min < 1 || max < min {
+        return false;
+    }
+    let n = frames as i32;
+    (min..=max).contains(&n)
+        && match gran {
+            -1 => frames.is_power_of_two(),
+            0 => n == pref,
+            1..=i32::MAX => (n - min) % gran == 0,
+            _ => false,
+        }
+}
+pub fn refresh_hardware(c: &Config, g: &mut Graph, self_caps: &Capabilities) -> Result<(), String> {
     if c.backend == 1 {
         if c.asio_name.is_empty() {
             g.reconfigure(0, 0);
@@ -1808,6 +2187,9 @@ pub fn refresh_hardware(c: &Config, g: &mut Graph) -> Result<(), String> {
             })
             .ok_or("所选 ASIO 声卡未连接")?;
         let a = Asio::open(&d)?;
+        if let Ok(bounds) = a.sizes() {
+            *self_caps.lock().unwrap() = Some((d.name.clone(), bounds));
+        }
         let (ni, no) = a.channels()?;
         if ni < 0
             || no < 1
@@ -1889,6 +2271,58 @@ fn decode_asio_name(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod note_tests {
     use super::*;
+
+    #[test]
+    fn device_bounds_reject_truncation_and_invalid_steps() {
+        assert!(!valid_buffer(usize::MAX, (32, 2048, 128, -1)));
+        assert!(!valid_buffer(128 + (1usize << 32), (32, 2048, 128, -1)));
+        assert!(!valid_buffer(32, (64, 512, 128, -1)));
+        assert!(valid_buffer(192, (64, 512, 128, 64)));
+        assert!(!valid_buffer(192, (64, 512, 128, 0)));
+    }
+    #[test]
+    fn hot_switch_never_reuses_the_removed_apps_audio() {
+        let mut graph = Graph::new(2, 2);
+        for name in ["a.exe", "b.exe"] {
+            graph
+                .add_application(crate::process_capture::Target {
+                    pid: 1,
+                    exe: name.into(),
+                    display_name: String::new(),
+                    speaking: false,
+                    audio_active: false,
+                })
+                .unwrap();
+        }
+        let before = app_inputs(&graph, &[], 48000);
+        before[0].queue.push([1.0; 2]);
+        before[1].queue.push([0.25; 2]);
+        graph.remove_application("a.exe");
+        let after = app_inputs(&graph, &before, 48000);
+        assert_eq!(after.len(), 1);
+        assert!(Arc::ptr_eq(&after[0], &before[1]));
+        assert_eq!(after[0].queue.pop(), Some([0.25; 2]));
+    }
+    #[test]
+    fn input_clock_tracks_both_directions_without_splitting_channels() {
+        for delta in [-1, 1] {
+            let q: Box<FrameRing> = zero_box();
+            let mut clock = InputClock::default();
+            for tick in 0..2400 {
+                let n = if tick % 50 == 0 { 128 + delta } else { 128 };
+                assert!(q.push_block(n as usize, 2, |_, v| v.copy_from_slice(&[0.5, -0.5])));
+                assert!(!clock.begin(&q, 2, 128, 128, 48000));
+                for _ in 0..128 {
+                    let mut out = [0.0; 2];
+                    clock.next(&q, &mut out);
+                    if tick > 0 {
+                        assert_eq!(out, [0.5, -0.5]);
+                    }
+                }
+            }
+            assert!(q.available() < 256);
+        }
+    }
 
     #[test]
     fn master_mute_blocks_routes_and_both_hardware_directions() {

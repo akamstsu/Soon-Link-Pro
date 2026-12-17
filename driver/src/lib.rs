@@ -17,7 +17,9 @@ use windows_sys::Win32::{
             GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
             GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
         },
-        Threading::GetCurrentProcessId,
+        Threading::{
+            AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, GetCurrentProcessId,
+        },
     },
 };
 const OK: i32 = 0;
@@ -37,6 +39,36 @@ fn text(dst: *mut u8, s: &str, n: usize) {
         ptr::copy_nonoverlapping(s.as_ptr(), dst, length);
     }
 }
+// One writer publishes the sample index and the corresponding callback time.
+// Readers never combine values from different buffer switches.
+#[derive(Default)]
+struct Timeline {
+    sequence: AtomicU64,
+    frames: AtomicU64,
+    ns: AtomicU64,
+}
+impl Timeline {
+    fn publish(&self, frames: u64, ns: u64) {
+        self.sequence.fetch_add(1, Ordering::AcqRel);
+        self.frames.store(frames, Ordering::Relaxed);
+        self.ns.store(ns, Ordering::Relaxed);
+        self.sequence.fetch_add(1, Ordering::Release);
+    }
+    fn read(&self) -> (u64, u64) {
+        loop {
+            let a = self.sequence.load(Ordering::Acquire);
+            let pair = (
+                self.frames.load(Ordering::Relaxed),
+                self.ns.load(Ordering::Relaxed),
+            );
+            std::sync::atomic::fence(Ordering::Acquire);
+            if a & 1 == 0 && a == self.sequence.load(Ordering::Relaxed) {
+                return pair;
+            }
+            std::hint::spin_loop();
+        }
+    }
+}
 #[repr(C)]
 struct Driver {
     vtable: *const usize,
@@ -53,7 +85,7 @@ struct Driver {
     buffers: Vec<(bool, usize, [Vec<f32>; 2])>,
     callbacks: Option<Callbacks>,
     running: Arc<AtomicBool>,
-    position: Arc<AtomicU64>,
+    position: Arc<Timeline>,
     worker: Option<JoinHandle<()>>,
     reset_cancel: Arc<AtomicBool>,
     reset_worker: Option<JoinHandle<()>>,
@@ -303,8 +335,18 @@ unsafe extern "system" fn start(d: *mut Driver) -> i32 {
         .shared()
         .client_buffer
         .store(x.frames as u32, Ordering::Release);
-    let start_frame = hardware.shared().engine_frames.load(Ordering::Acquire);
-    x.position.store(0, Ordering::Release);
+    let mut epoch = hardware
+        .shared()
+        .client_epoch
+        .fetch_add(1, Ordering::AcqRel)
+        .wrapping_add(1);
+    let signal = BlockSignal::open(
+        mappings[0].shared().engine_owner.load(Ordering::Acquire),
+        false,
+    );
+    let origin = std::time::Instant::now();
+    let base = clock_ms() * 1_000_000;
+    x.position.publish(0, base);
     x.running.store(true, Ordering::Release);
     let running = x.running.clone();
     let position = x.position.clone();
@@ -331,22 +373,47 @@ unsafe extern "system" fn start(d: *mut Driver) -> i32 {
         .spawn(move || {
             timeBeginPeriod(1);
             let mut side = 0usize;
-            let mut due = start_frame + frames as u64;
-            let mut readers: Vec<_> = (0..bus_count)
-                .map(|_| AdaptiveReader::new(rate as u32, frames))
-                .collect();
-            let mut virtuals = vec![[0.0; 2]; bus_count];
+            let mut due = 0;
+            let mut sample_index = 0;
+            let mut virtuals = vec![[0.0; 2]; bus_count * frames];
+            let mut inputs = vec![0.0; ni * frames];
+            let mut outputs = vec![0.0; no * frames];
+            // The registering thread owns and releases this MMCSS task.
+            let mut task = 0;
+            let mmcss = AvSetMmThreadCharacteristicsW(windows_sys::w!("Pro Audio"), &mut task);
             'audio: while running.load(Ordering::Acquire) {
-                while hardware.shared().engine_frames.load(Ordering::Acquire) < due {
+                loop {
+                    let shared = hardware.shared();
+                    if due == 0 && shared.accepted_epoch.load(Ordering::Acquire) == epoch {
+                        due = shared.client_start.load(Ordering::Acquire) + frames as u64;
+                    }
+                    if due != 0 && shared.engine_frames.load(Ordering::Acquire) >= due {
+                        break;
+                    }
                     if !running.load(Ordering::Acquire)
+                        || shared.client_epoch.load(Ordering::Acquire) != epoch
                         || hardware.shared().generation.load(Ordering::Acquire) != generation
                         || !mappings[0].shared().engine_live()
+                        || mappings[0].shared().owner.load(Ordering::Acquire) != pid
                     {
                         break 'audio;
                     }
-                    thread::sleep(Duration::from_micros(250));
+                    if due == 0 {
+                        mappings[0]
+                            .shared()
+                            .client_heartbeat
+                            .store(clock_ms(), Ordering::Release);
+                    }
+                    if let Some(event) = &signal {
+                        // Timeout is only a stop/liveness check. Recheck the
+                        // frame counter immediately; never sleep after a timeout.
+                        event.wait();
+                    } else {
+                        thread::sleep(Duration::from_micros(250));
+                    }
                 }
                 if hardware.shared().generation.load(Ordering::Acquire) != generation
+                    || hardware.shared().client_epoch.load(Ordering::Acquire) != epoch
                     || !mappings.iter().all(|m| {
                         m.shared().engine_live()
                             && m.shared().rate.load(Ordering::Acquire) as f64 == rate
@@ -355,67 +422,127 @@ unsafe extern "system" fn start(d: *mut Driver) -> i32 {
                 {
                     break;
                 }
+                // A long host stall can outlive the mixer's heartbeat lease.
+                // Restart the timeline instead of waiting on a muted connection.
+                let expired = !mappings[0].shared().client_live();
                 for mapping in &mappings {
                     mapping
                         .shared()
                         .client_heartbeat
                         .store(clock_ms(), Ordering::Release);
                 }
-                for (_, _, p) in &pointers {
-                    std::ptr::write_bytes(p[side] as *mut f32, 0, frames);
-                }
-                let mut raw = [0.0; MAX_HARDWARE_CHANNELS];
-                if hardware.shared().to_daw.available() > frames.saturating_mul(4) {
-                    while hardware.shared().to_daw.available() > frames.saturating_mul(2) {
-                        hardware.shared().to_daw.pop(&mut raw[..ni]);
+                let current = hardware.shared().engine_frames.load(Ordering::Acquire);
+                let period = hardware.shared().engine_block.load(Ordering::Acquire) as u64;
+                let lag = current.saturating_sub(due);
+                if expired
+                    || lag + frames as u64 > HARDWARE_CAPACITY as u64
+                    || hardware.shared().to_daw.available() < frames
+                    || mappings
+                        .iter()
+                        .take(bus_count)
+                        .any(|m| (m.shared().to_client.available() as usize) < frames)
+                {
+                    hardware.shared().to_daw.discard();
+                    for mapping in &mappings {
+                        mapping.shared().to_client.discard();
                     }
+                    let next = epoch.wrapping_add(1);
+                    if hardware
+                        .shared()
+                        .client_epoch
+                        .compare_exchange(epoch, next, Ordering::AcqRel, Ordering::Acquire)
+                        .is_err()
+                    {
+                        break;
+                    }
+                    epoch = next;
+                    due = 0;
+                    continue;
                 }
-                for f in 0..frames {
-                    hardware.shared().to_daw.pop(&mut raw[..ni]);
-                    for (input, ch, p) in &pointers {
-                        if *input && *ch < ni {
-                            *(p[side] as *mut f32).add(f) = raw[*ch];
+                if current.saturating_sub(due) > period.max(frames as u64) * 2 {
+                    // The host stalled. Discard the same span on every input, not
+                    // normal bursts when the device block exceeds the host block.
+                    let skip = ((current - due) / frames as u64) * frames as u64;
+                    hardware.shared().to_daw.skip(skip as usize);
+                    for mapping in &mappings {
+                        mapping.shared().to_client.skip(skip as usize);
+                    }
+                    due += skip;
+                }
+                for (bus, m) in mappings.iter().take(bus_count).enumerate() {
+                    m.shared()
+                        .to_client
+                        .pop_frames(frames, |f, v| virtuals[bus * frames + f] = v);
+                }
+                // Release the physical cursor last. It gates the producer's
+                // next complete block, including when there are no inputs.
+                hardware.shared().to_daw.pop_block(frames, ni, |f, row| {
+                    inputs[f * ni..(f + 1) * ni].copy_from_slice(row)
+                });
+                for (input, ch, p) in &pointers {
+                    let buf = std::slice::from_raw_parts_mut(p[side] as *mut f32, frames);
+                    if !*input {
+                        buf.fill(0.0);
+                    } else if *ch < ni {
+                        for (f, v) in buf.iter_mut().enumerate() {
+                            *v = inputs[f * ni + *ch];
+                        }
+                    } else {
+                        let c = *ch - ni;
+                        for (f, v) in buf.iter_mut().enumerate() {
+                            *v = virtuals[c / 2 * frames + f][c % 2];
                         }
                     }
-                    for bus in 0..bus_count {
-                        let sample = readers[bus].next(&mappings[bus].shared().to_client);
-                        for (input, ch, p) in &pointers {
-                            if *input && *ch >= ni && (*ch - ni) / 2 == bus {
-                                *(p[side] as *mut f32).add(f) = sample[(*ch - ni) % 2];
-                            }
-                        }
-                    }
                 }
+                position.publish(sample_index, base + origin.elapsed().as_nanos() as u64);
                 cb(side as i32, 0);
-                for f in 0..frames {
-                    raw.fill(0.0);
-                    virtuals.fill([0.0; 2]);
-                    for (input, ch, p) in &pointers {
-                        if !*input {
-                            let v = *(p[side] as *const f32).add(f);
-                            if *ch < no {
-                                raw[*ch] = v;
-                            } else {
-                                virtuals[(*ch - no) / 2][(*ch - no) % 2] = v;
+                if !running.load(Ordering::Acquire) {
+                    break;
+                }
+                if hardware.shared().client_epoch.load(Ordering::Acquire) != epoch
+                    || hardware.shared().generation.load(Ordering::Acquire) != generation
+                {
+                    break;
+                }
+                outputs.fill(0.0);
+                virtuals.fill([0.0; 2]);
+                for (input, ch, p) in &pointers {
+                    if !*input {
+                        let buf = std::slice::from_raw_parts(p[side] as *const f32, frames);
+                        if *ch < no {
+                            for (f, v) in buf.iter().enumerate() {
+                                outputs[f * no + *ch] = *v;
+                            }
+                        } else {
+                            let c = *ch - no;
+                            for (f, v) in buf.iter().enumerate() {
+                                virtuals[c / 2 * frames + f][c % 2] = *v;
                             }
                         }
                     }
-                    hardware.shared().from_daw.push(&raw[..no]);
-                    for bus in 0..bus_count {
-                        mappings[bus].shared().to_engine.push(virtuals[bus]);
-                    }
                 }
-                position.fetch_add(frames as u64, Ordering::Release);
+                hardware.shared().from_daw.push_block(frames, no, |f, raw| {
+                    if f == 0 {
+                        for (bus, m) in mappings.iter().take(bus_count).enumerate() {
+                            m.shared().to_engine.push_frames(
+                                virtuals[bus * frames..(bus + 1) * frames].iter().copied(),
+                            );
+                        }
+                    }
+                    raw.copy_from_slice(&outputs[f * no..(f + 1) * no]);
+                });
+                sample_index += frames as u64;
                 side ^= 1;
                 due += frames as u64;
-                let current = hardware.shared().engine_frames.load(Ordering::Acquire);
-                if current > due + frames as u64 * 4 {
-                    due = current + frames as u64;
-                }
+            }
+            if !mmcss.is_null() {
+                AvRevertMmThreadCharacteristics(mmcss);
             }
             running.store(false, Ordering::Release);
             for m in &mappings {
-                if m.shared().owner.load(Ordering::Acquire) == pid {
+                if hardware.shared().client_epoch.load(Ordering::Acquire) == epoch
+                    && m.shared().owner.load(Ordering::Acquire) == pid
+                {
                     m.shared().owner.store(0, Ordering::Release);
                     m.shared().client_heartbeat.store(0, Ordering::Release);
                 }
@@ -525,13 +652,20 @@ unsafe extern "system" fn latencies(d: *mut Driver, i: *mut i32, o: *mut i32) ->
     if i.is_null() || o.is_null() {
         return INVALID;
     }
-    let queue = (*d).frames.max((*d).rate as usize / 125);
-    *i = ((*d).frames + queue) as i32;
-    *o = ((*d).frames + queue) as i32;
+    let h = (*d).hardware.shared();
+    let period = h.engine_block.load(Ordering::Acquire) as usize;
+    let safety = h.safety_blocks.load(Ordering::Acquire) as usize;
+    let queue = return_target(period, (*d).frames, safety);
+    *i = h.input_latency.load(Ordering::Acquire) as i32;
+    *o = h
+        .output_latency
+        .load(Ordering::Acquire)
+        .saturating_add(queue as u32)
+        .min(i32::MAX as u32) as i32;
     OK
 }
 unsafe extern "system" fn sizes(
-    _: *mut Driver,
+    d: *mut Driver,
     min: *mut i32,
     max: *mut i32,
     pref: *mut i32,
@@ -542,7 +676,12 @@ unsafe extern "system" fn sizes(
     }
     *min = MIN_BUFFER as i32;
     *max = MAX_BUFFER as i32;
-    *pref = DEFAULT_BUFFER as i32;
+    let period = (*d).hardware.shared().engine_block.load(Ordering::Acquire) as usize;
+    *pref = if period.is_power_of_two() && (MIN_BUFFER..=MAX_BUFFER).contains(&period) {
+        period as i32
+    } else {
+        DEFAULT_BUFFER as i32
+    };
     *gran = -1;
     OK
 }
@@ -611,12 +750,12 @@ unsafe extern "system" fn position(d: *mut Driver, p: *mut Samples, t: *mut Samp
     if p.is_null() || t.is_null() {
         return INVALID;
     }
-    let n = (*d).position.load(Ordering::Acquire);
+    let (n, ns) = (*d).position.read();
     *p = Samples {
         hi: (n >> 32) as u32,
         lo: n as u32,
     };
-    let ns = clock_ms() * 1_000_000;
+
     *t = Samples {
         hi: (ns >> 32) as u32,
         lo: ns as u32,
@@ -826,7 +965,7 @@ unsafe extern "system" fn instance(
         buffers: Vec::new(),
         callbacks: None,
         running: Arc::new(AtomicBool::new(false)),
-        position: Arc::new(AtomicU64::new(0)),
+        position: Arc::new(Timeline::default()),
         worker: None,
         reset_cancel: Arc::new(AtomicBool::new(false)),
         reset_worker: None,

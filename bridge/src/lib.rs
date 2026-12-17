@@ -22,7 +22,7 @@ pub const CLSIDS: [&str; LEGACY_BUSES] = [
     "{A1258C03-6F49-48F8-A501-663051290003}",
     "{A1258C04-6F49-48F8-A501-663051290004}",
 ];
-pub const MAGIC: u32 = 0x50425431;
+pub const MAGIC: u32 = 0x50425432;
 // The saved normalized control uses a -40..0 dB scale, with zero meaning mute.
 // Keep the scale stable when loading existing profiles.
 pub fn fader_db(position: f32) -> f32 {
@@ -61,6 +61,13 @@ pub struct Ring {
 /// Shared-memory SPSC queue: one producer and one consumer per instance.
 /// Publish the write cursor after samples, and the read cursor after consumption.
 impl Ring {
+    /// Consumer only. Never advance across an unpublished or invalid span.
+    pub fn skip(&self, count: usize) {
+        let n = count.min(self.available() as usize);
+        let tail = self.read.load(Ordering::Relaxed);
+        self.read
+            .store(tail.wrapping_add(n as u32), Ordering::Release);
+    }
     pub fn push(&self, frame: [f32; 2]) -> bool {
         self.push_frames(std::iter::once(frame))
     }
@@ -172,7 +179,7 @@ unsafe impl Send for Mapping {}
 unsafe impl Sync for Mapping {}
 impl Mapping {
     pub fn open(bus: usize) -> Result<Self, String> {
-        let name: Vec<u16> = format!("Local\\PatchbayAsioBus{}_v1\0", bus + 1)
+        let name: Vec<u16> = format!("Local\\PatchbayAsioBus{}_v2\0", bus + 1)
             .encode_utf16()
             .collect();
         unsafe {
@@ -302,6 +309,60 @@ mod tests {
         }
     }
     #[test]
+    fn usb_modes_track_callback_size_and_recover_after_starvation() {
+        let q = empty_ring();
+        for (ms, floor) in [(2, 96), (4, 192), (8, 384)] {
+            let mut reader = AdaptiveReader::new(48000, 64, ms);
+            assert_eq!(reader.target(), floor);
+            reader.set_block(480);
+            assert_eq!(reader.target(), 480);
+            reader.set_block(64);
+            assert!(q.push_frames((0..floor - 1).map(|_| [0.5, -0.5])));
+            assert_eq!(reader.next(&q), [0.0; 2]);
+            assert!(q.push([0.5, -0.5]));
+            assert_eq!(reader.next(&q), [0.5, -0.5]);
+            for _ in 0..floor + 3 {
+                reader.next(&q);
+            }
+            assert_eq!(reader.underruns, 1);
+            assert_eq!(reader.target(), floor + 48);
+            for _ in 0..2400 {
+                reader.next(&q);
+            }
+            assert_eq!(reader.target(), floor);
+        }
+    }
+    #[test]
+    fn jitter_margin_decays_while_stream_is_active() {
+        let ring = empty_ring();
+        let mut reader = AdaptiveReader::new(48000, 64, 2);
+        assert!(ring.push_frames((0..96).map(|_| [1.0; 2])));
+        for _ in 0..100 {
+            reader.next(&ring);
+        }
+        assert_eq!(reader.target(), 144);
+        assert!(ring.push_frames((0..160).map(|_| [1.0; 2])));
+        for _ in 0..480001 {
+            assert!(ring.push([1.0; 2]));
+            assert_eq!(reader.next(&ring), [1.0; 2]);
+        }
+        assert_eq!(reader.target(), 96);
+        assert_eq!(reader.underruns, 1);
+    }
+    #[test]
+    fn usb_exact_callback_blocks_need_no_future_packet() {
+        let q = empty_ring();
+        let mut reader = AdaptiveReader::new(48000, 128, 2);
+        for _ in 0..200 {
+            assert!(q.push_frames((0..128).map(|_| [0.5, -0.5])));
+            for _ in 0..128 {
+                assert_eq!(reader.next(&q), [0.5, -0.5]);
+            }
+        }
+        assert_eq!(reader.underruns, 0);
+        assert_eq!(reader.resyncs, 0);
+    }
+    #[test]
     fn logical_limit_refuses_whole_blocks_without_overwriting() {
         let ring = empty_ring();
         assert!(ring.push_frames_limited([[1.0; 2], [2.0; 2]].into_iter(), 3));
@@ -415,6 +476,10 @@ mod tests {
 /// One consumer per ring. Small continuous rate adjustment follows the hardware
 /// clock; bounded recovery drops old frames after a stalled consumer.
 pub struct AdaptiveReader {
+    stable: usize,
+    empty: usize,
+    floor: usize,
+    extra: usize,
     ready: bool,
     phase: f64,
     step: f64,
@@ -426,58 +491,99 @@ pub struct AdaptiveReader {
     pub resyncs: u64,
 }
 impl AdaptiveReader {
-    pub fn new(rate: u32, buffer: usize) -> Self {
+    pub fn new(rate: u32, buffer: usize, milliseconds: usize) -> Self {
+        let floor = (rate as usize * milliseconds.clamp(2, 8))
+            .div_ceil(1000)
+            .max(2);
         Self {
+            stable: 0,
+            empty: 0,
+            floor,
+            extra: 0,
             ready: false,
             phase: 0.0,
             step: 1.0,
             a: [0.0; 2],
             b: [0.0; 2],
-            target: buffer.max(rate as usize / 125).min(2048),
+            target: buffer.max(floor).min(CAPACITY / 2),
             rate,
             underruns: 0,
             resyncs: 0,
         }
     }
+    pub fn active(&self) -> bool {
+        self.ready || self.extra > 0
+    }
+    pub fn set_block(&mut self, frames: usize) {
+        self.target = frames.max(self.floor).min(CAPACITY / 2);
+    }
+    pub fn target(&self) -> usize {
+        self.target + self.extra
+    }
     pub fn reset(&mut self) {
+        self.stable = 0;
+        self.empty = 0;
+        self.extra = 0;
         self.ready = false;
         self.phase = 0.0;
         self.step = 1.0;
     }
     pub fn next(&mut self, ring: &Ring) -> [f32; 2] {
         let available = ring.available() as usize;
-        if available > self.target + self.rate as usize / 25 {
-            for _ in self.target..available {
-                let _ = ring.pop();
+        if available == 0 && !self.ready {
+            if self.extra > 0 {
+                self.empty += 1;
+                if self.empty >= self.rate as usize / 25 {
+                    self.reset();
+                }
             }
+            return [0.0; 2];
+        }
+        self.empty = 0;
+        let target = self.target();
+        if available > target + self.rate as usize / 25 {
+            ring.skip(available - target);
             self.reset();
             self.resyncs += 1;
         }
         if !self.ready {
-            if (ring.available() as usize) < self.target.max(2) {
+            if (ring.available() as usize) < target {
                 return [0.0; 2];
             }
-            self.a = ring.pop().unwrap_or([0.0; 2]);
             self.b = ring.pop().unwrap_or([0.0; 2]);
+            self.a = self.b;
             self.ready = true;
         }
-        let error = ring.available() as f64 - self.target as f64;
+        // Advance on demand, not after the last sample of a callback. An
+        // exactly full block must not need the next producer block to exist yet.
+        while self.phase >= 1.0 {
+            let Some(v) = ring.pop() else {
+                let extra = self.extra;
+                self.reset();
+                self.extra = (extra + self.rate as usize / 1000).min(self.rate as usize / 125);
+                self.underruns += 1;
+                return [0.0; 2];
+            };
+            self.phase -= 1.0;
+            self.a = self.b;
+            self.b = v;
+        }
+        // Lower the setpoint slowly. The existing rate servo removes the
+        // surplus continuously instead of cutting a hole in the stream.
+        if self.extra > 0 {
+            self.stable += 1;
+            if self.stable >= self.rate as usize * 10 {
+                self.extra = self
+                    .extra
+                    .saturating_sub((self.rate as usize / 1000).max(1));
+                self.stable = 0;
+            }
+        }
+        let error = ring.available() as f64 - target as f64;
         let desired = 1.0 + (error / self.rate as f64 * 0.1).clamp(-0.005, 0.005);
         self.step += (desired - self.step) * 0.0001;
         let out = std::array::from_fn(|i| self.a[i] + (self.b[i] - self.a[i]) * self.phase as f32);
         self.phase += self.step;
-        while self.phase >= 1.0 {
-            self.phase -= 1.0;
-            self.a = self.b;
-            match ring.pop() {
-                Some(v) => self.b = v,
-                None => {
-                    self.reset();
-                    self.underruns += 1;
-                    break;
-                }
-            }
-        }
         out
     }
 }

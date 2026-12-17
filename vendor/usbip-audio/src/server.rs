@@ -33,6 +33,22 @@ struct Exported {
     device: Arc<dyn UsbDevice>,
     devnum: u32,
     active: Arc<AtomicBool>,
+    imported: Arc<AtomicBool>,
+}
+
+// One imported connection owns both SPSC stream endpoints until its workers exit.
+struct ImportLease(Arc<AtomicBool>);
+impl ImportLease {
+    fn claim(flag: &Arc<AtomicBool>) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self(flag.clone()))
+    }
+}
+impl Drop for ImportLease {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 type Devices = Arc<RwLock<BTreeMap<String, Exported>>>;
@@ -103,6 +119,13 @@ impl Server {
         })
     }
 
+    pub fn imported(&self, busid: &str) -> bool {
+        self.devices
+            .read()
+            .unwrap()
+            .get(busid)
+            .is_some_and(|d| d.imported.load(Ordering::Acquire))
+    }
     pub fn port(&self) -> u16 {
         self.port
     }
@@ -116,6 +139,7 @@ impl Server {
             device,
             devnum,
             active: Arc::new(AtomicBool::new(true)),
+            imported: Arc::new(AtomicBool::new(false)),
         };
         if let Some(previous) = self
             .devices
@@ -234,6 +258,7 @@ fn serve_client(
 ) -> io::Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_millis(500)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     stream.set_nodelay(true)?;
     let mut preamble = [0; 8];
     read_exact_active(&mut stream, &mut preamble, stop, None)?;
@@ -268,15 +293,16 @@ fn serve_client(
                 .unwrap()
                 .get(busid)
                 .filter(|e| e.active.load(Ordering::Acquire))
-                .map(|e| {
-                    (
+                .and_then(|e| {
+                    Some((
+                        ImportLease::claim(&e.imported)?,
                         device_info(busid, e, false),
                         e.device.clone(),
                         e.active.clone(),
-                    )
+                    ))
                 });
             match found {
-                Some((info, device, active)) => {
+                Some((_lease, info, device, active)) => {
                     let mut out = op_reply_header(0x0003, 0);
                     out.extend_from_slice(&info);
                     stream.write_all(&out)?;
@@ -423,9 +449,16 @@ fn serve_imported(
         let (connection, device) = (connection.clone(), device.clone());
         thread::Builder::new()
             .name("usbip-interrupt".into())
-            .spawn(move || complete_interrupts(&connection, &*device))?
+            .spawn(move || complete_interrupts(&connection, &*device))
     };
-    let result = read_urbs(&mut stream, &connection, &*device, active, stop, &**clock);
+    let (interrupter, result) = match interrupter {
+        Ok(worker) => (
+            Some(worker),
+            read_urbs(&mut stream, &connection, &*device, active, stop, &**clock),
+        ),
+        Err(error) => (None, Err(error)),
+    };
+    let _ = stream.shutdown(std::net::Shutdown::Both);
     let notifiers: Vec<Notifier> = {
         let mut pending = connection.pending.lock().unwrap();
         pending.closed = true;
@@ -439,8 +472,9 @@ fn serve_imported(
     connection.interrupts_changed.notify_all();
     notifiers.iter().for_each(Notifier::notify);
     let _ = completer.join();
-    let _ = interrupter.join();
-    let _ = stream.shutdown(std::net::Shutdown::Both);
+    if let Some(worker) = interrupter {
+        let _ = worker.join();
+    }
     result
 }
 
@@ -712,6 +746,15 @@ fn complete_interrupts(connection: &Connection, device: &dyn UsbDevice) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_reconnect_requires_previous_import_to_finish() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let first = ImportLease::claim(&flag).unwrap();
+        assert!(ImportLease::claim(&flag).is_none());
+        drop(first);
+        assert!(ImportLease::claim(&flag).is_some());
+    }
 
     #[test]
     fn transfers_continue_the_endpoint_timing() {
