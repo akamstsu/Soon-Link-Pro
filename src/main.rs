@@ -5,6 +5,7 @@ mod asio;
 mod audio;
 mod diagnostics;
 mod driver_tools;
+mod endpoint_appearance;
 mod engine_control;
 mod mcp;
 mod process_capture;
@@ -3796,6 +3797,17 @@ impl eframe::App for App {
 }
 fn main() -> eframe::Result {
     let args: Vec<_> = std::env::args().collect();
+    if args
+        .get(1)
+        .is_some_and(|arg| arg == "--migrate-endpoint-appearance")
+    {
+        // Elevated installer only. This exits before opening the workbench,
+        // restoring configuration, or starting the audio engine.
+        if !matches!(endpoint_appearance::migrate(), Ok(true)) {
+            std::process::exit(7);
+        }
+        return Ok(());
+    }
     let screenshot = args
         .iter()
         .position(|a| a == "--screenshot")

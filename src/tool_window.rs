@@ -38,30 +38,33 @@ impl Tool {
         }
         let (title, size, min) = self.spec();
         let id = self.id();
-        let key = Id::new(("tool-geometry-v1", self));
-        let first = ctx.cumulative_pass_nr_for(id) == 0;
+        let first = ctx.input(|input| !input.raw.viewports.contains_key(&id));
         let mut builder = ViewportBuilder::default()
             .with_title(format!("{title} · Soon Link Pro"))
             .with_decorations(true)
             .with_resizable(true)
             .with_min_inner_size(min);
-        let mut restore = None;
+        let mut target = None;
         if first {
-            // Never feed live dimensions back into the builder while dragging.
-            let saved = ctx.data_mut(|data| data.get_persisted::<[f32; 4]>(key));
+            let scale = ctx.pixels_per_point();
+            let owner = ctx
+                .input(|i| i.viewport().outer_rect)
+                .filter(|r| r.is_finite() && r.is_positive());
+            target = owner.map(|rect| {
+                let center = rect.center() * scale;
+                work_area_at(center).unwrap_or(rect * scale)
+            });
             let mut initial = size;
-            if let Some([x, y, w, h]) = saved {
-                if [x, y, w, h].iter().all(|v| v.is_finite()) && on_screen(x, y) {
-                    restore = Some(pos2(x, y));
-                    initial = vec2(w, h);
-                }
+            if let Some(area) = target {
+                initial = size.min(area.size() / scale - vec2(32.0, 64.0));
+                // Seed the monitor before the native window is shown. The final
+                // position uses its actual border size and scale below.
+                builder =
+                    builder.with_position(center_window(area, initial.max(min) * scale) / scale);
             }
-            if restore.is_none() {
-                if let Some(screen) = ctx.input(|i| i.viewport().monitor_size) {
-                    initial = initial.min(screen - vec2(40.0, 100.0));
-                }
-            }
-            builder = builder.with_inner_size(initial.max(min));
+            builder = builder
+                .with_inner_size(initial.max(min))
+                .with_visible(false);
         }
         ctx.show_viewport_immediate(id, builder, |child, class| {
             if class == ViewportClass::Embedded {
@@ -80,34 +83,21 @@ impl Tool {
                 }
                 return;
             }
-            let scale = child.pixels_per_point();
-            let (closing, geometry) = child.input(|i| {
-                let v = i.viewport();
-                let rects = if v.minimized == Some(true) || v.maximized == Some(true) {
-                    None
-                } else {
-                    v.outer_rect.zip(v.inner_rect)
-                };
-                (v.close_requested(), rects)
-            });
-            if closing {
+            if child.input(|i| i.viewport().close_requested()) {
                 *open = false;
                 child.request_repaint_of(ViewportId::ROOT);
                 return;
             }
-            if let Some(origin) = restore.take() {
-                child.send_viewport_cmd(ViewportCommand::OuterPosition(origin / scale));
-            } else if let Some((outer, inner)) = geometry {
-                if inner.is_positive() && outer.is_finite() && inner.is_finite() {
-                    // Physical origin works across screens; content size stays in UI points.
-                    let pos = outer.min * scale;
-                    let rect = [pos.x, pos.y, inner.width(), inner.height()];
-                    child.data_mut(|data| {
-                        if data.get_persisted::<[f32; 4]>(key) != Some(rect) {
-                            data.insert_persisted(key, rect);
-                        }
-                    });
+            if first {
+                let scale = child.pixels_per_point();
+                if let Some((area, outer)) = target.zip(child.input(|i| i.viewport().outer_rect)) {
+                    let origin = center_window(area, outer.size() * scale);
+                    child.send_viewport_cmd(ViewportCommand::OuterPosition(origin / scale));
                 }
+                // eframe applies immediate viewport commands after drawing and
+                // swapping the frame; reveal after sizing and positioning it.
+                child.send_viewport_cmd(ViewportCommand::Visible(true));
+                child.send_viewport_cmd(ViewportCommand::Focus);
             }
             CentralPanel::default()
                 .frame(Frame::new().fill(crate::PANEL).inner_margin(18.0))
@@ -121,15 +111,33 @@ impl Tool {
     }
 }
 
-fn on_screen(x: f32, y: f32) -> bool {
+fn center_window(area: Rect, size: Vec2) -> Pos2 {
+    area.min + ((area.size() - size) * 0.5).max(Vec2::ZERO)
+}
+
+fn work_area_at(point: Pos2) -> Option<Rect> {
     use windows_sys::Win32::{
         Foundation::POINT,
-        Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONULL},
+        Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST},
     };
-    let title = POINT {
-        x: (x + 40.0) as i32,
-        y: (y + 14.0) as i32,
+    let point = POINT {
+        x: point.x.round() as i32,
+        y: point.y.round() as i32,
     };
-    // This borrowed monitor handle is used only to check that a title bar is reachable.
-    unsafe { !MonitorFromPoint(title, MONITOR_DEFAULTTONULL).is_null() }
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // The monitor handle is borrowed and info stays valid for the call.
+    unsafe {
+        let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
+        if monitor.is_null() || GetMonitorInfoW(monitor, &mut info) == 0 {
+            return None;
+        }
+    }
+    let area = info.rcWork;
+    Some(Rect::from_min_max(
+        pos2(area.left as f32, area.top as f32),
+        pos2(area.right as f32, area.bottom as f32),
+    ))
 }

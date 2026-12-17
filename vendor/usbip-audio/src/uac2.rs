@@ -35,6 +35,11 @@ const CAPTURE_OUTPUT_TERMINAL: u8 = 5;
 const CAPTURE_FEATURE_UNIT: u8 = 6;
 const PLAYBACK_FEATURE_UNIT: u8 = 7;
 const VOLUME_CONTROL: u8 = 0x02;
+// UAC2 uses two bits per control: 0b11 means host programmable.
+const VOLUME_READ_WRITE: u32 = 0b11 << (2 * (VOLUME_CONTROL - 1));
+const TERMINAL_MICROPHONE: u16 = 0x0201;
+const TERMINAL_SPEAKER: u16 = 0x0301;
+const TERMINAL_LINE_CONNECTOR: u16 = 0x0603;
 // UAC2 Volume Control values are signed, in units of 1/256 dB.
 const VOLUME_MIN: i16 = -96 * 256;
 const VOLUME_MAX: i16 = 0;
@@ -68,10 +73,12 @@ pub struct Uac2Config {
     pub playback_name: Option<String>,
     /// Name of the capture terminal (shown by Windows as the input's name), if any
     pub capture_name: Option<String>,
+    /// Describe both routed streams as line connections rather than speakers/microphones.
+    pub line_terminals: bool,
     /// Whether the capture terminal has a connector, unplugged until [`Uac2Device::set_capture_connected`];
     /// without, the input is always plugged in
     pub capture_connector: bool,
-    /// Expose an independent master volume from -96 to 0 dB for each enabled stream.
+    /// Expose volume from -96 to 0 dB: master on playback, per channel on capture.
     pub endpoint_volume: bool,
 }
 
@@ -162,7 +169,7 @@ pub struct Uac2Device<S: Uac2Streams> {
     streams: S,
     state: Mutex<State>,
     connector: Connector,
-    capture_volume_db: AtomicI16,
+    capture_volume_db: Box<[AtomicI16]>,
     playback_volume_db: AtomicI16,
 }
 
@@ -191,9 +198,8 @@ fn channel_config(channels: u16) -> u32 {
     }
 }
 
-fn apply_volume(volume: &AtomicI16, samples: &mut [i32]) {
-    // Snapshot the level once per USB transfer. Preserve the exact samples at 0 dB.
-    let db = volume.load(Ordering::Relaxed);
+fn apply_volume<'a>(db: i16, samples: impl Iterator<Item = &'a mut i32>) {
+    // Preserve the exact samples at 0 dB.
     if db != VOLUME_MAX {
         let gain = 10f64.powf(f64::from(db) / (20.0 * 256.0));
         for sample in samples {
@@ -221,12 +227,19 @@ fn microframe_frames(start_ns: u64, count: usize, rate: u32) -> impl Iterator<It
 impl<S: Uac2Streams> Uac2Device<S> {
     pub fn new(config: Uac2Config, streams: S) -> Result<Self, String> {
         config.validate()?;
+        let capture_volume_db = if config.endpoint_volume {
+            (0..config.capture_channels)
+                .map(|_| AtomicI16::new(VOLUME_MAX))
+                .collect()
+        } else {
+            Box::default()
+        };
         Ok(Self {
             config,
             streams,
             state: Default::default(),
             connector: Default::default(),
-            capture_volume_db: AtomicI16::new(VOLUME_MAX),
+            capture_volume_db,
             playback_volume_db: AtomicI16::new(VOLUME_MAX),
         })
     }
@@ -249,8 +262,7 @@ impl<S: Uac2Streams> Uac2Device<S> {
     }
 
     fn volume_request(volume: &AtomicI16, setup: Setup, data: &[u8]) -> Result<Vec<u8>, i32> {
-        // Only channel 0 (master) advertises the Volume Control.
-        if setup.value != u16::from(VOLUME_CONTROL) << 8 {
+        if (setup.value >> 8) as u8 != VOLUME_CONTROL {
             return Err(EPIPE);
         }
         let mut reply = match (setup.request_type, setup.request, data) {
@@ -419,12 +431,19 @@ fn output_terminal(out: &mut Vec<u8>, id: u8, terminal_type: u16, source: u8, na
 }
 
 fn volume_feature_unit(out: &mut Vec<u8>, id: u8, source: u8, channels: u16) -> u8 {
-    let start = out.len();
-    let len = feature_unit_length(channels);
-    out.extend_from_slice(&[len as u8, 0x24, 0x06, id, source]);
-    // bmaControls(0): master volume is host programmable; no per-channel controls.
-    out.extend_from_slice(&0x0000_000c_u32.to_le_bytes());
-    out.resize(start + len, 0); // remaining bmaControls and iFeature
+    let len = feature_unit_length(channels) as u8;
+    out.extend_from_slice(&[len, 0x24, 0x06, id, source]);
+    // Playback retains its master control. Capture exposes one control per
+    // logical channel so Windows can drive its channel volume directly.
+    for channel in 0..=channels {
+        let controls = if (id == CAPTURE_FEATURE_UNIT) == (channel != 0) {
+            VOLUME_READ_WRITE
+        } else {
+            0
+        };
+        out.extend_from_slice(&controls.to_le_bytes());
+    }
+    out.push(0); // iFeature
     id
 }
 
@@ -471,8 +490,18 @@ impl<S: Uac2Streams> UsbDevice for Uac2Device<S> {
                 PLAYBACK_INPUT_TERMINAL
             };
             let label = name(&c.playback_name, STRING_PLAYBACK);
-            output_terminal(&mut ac, PLAYBACK_OUTPUT_TERMINAL, 0x0301, source, label);
-            // speaker
+            let terminal_type = if c.line_terminals {
+                TERMINAL_LINE_CONNECTOR
+            } else {
+                TERMINAL_SPEAKER
+            };
+            output_terminal(
+                &mut ac,
+                PLAYBACK_OUTPUT_TERMINAL,
+                terminal_type,
+                source,
+                label,
+            );
         }
         if capture.is_some() {
             let label = name(&c.capture_name, STRING_CAPTURE);
@@ -480,7 +509,11 @@ impl<S: Uac2Streams> UsbDevice for Uac2Device<S> {
             input_terminal(
                 &mut ac,
                 CAPTURE_INPUT_TERMINAL,
-                0x0201,
+                if c.line_terminals {
+                    TERMINAL_LINE_CONNECTOR
+                } else {
+                    TERMINAL_MICROPHONE
+                },
                 c.capture_channels,
                 controls,
                 label,
@@ -576,11 +609,12 @@ impl<S: Uac2Streams> UsbDevice for Uac2Device<S> {
                 self.connector_request(setup)
             }
             (0x21 | 0xa1, _) if interface == 0 && self.config.endpoint_volume => {
+                let channel = usize::from(setup.value as u8);
                 let volume = match (setup.index >> 8) as u8 {
-                    CAPTURE_FEATURE_UNIT if self.config.capture_channels > 0 => {
-                        &self.capture_volume_db
+                    CAPTURE_FEATURE_UNIT if channel > 0 => {
+                        self.capture_volume_db.get(channel - 1).ok_or(EPIPE)?
                     }
-                    PLAYBACK_FEATURE_UNIT if self.config.playback_channels > 0 => {
+                    PLAYBACK_FEATURE_UNIT if channel == 0 && self.config.playback_channels > 0 => {
                         &self.playback_volume_db
                     }
                     _ => return Err(EPIPE),
@@ -660,7 +694,10 @@ impl<S: Uac2Streams> UsbDevice for Uac2Device<S> {
                 state.playback_end = Some((end_ns, start + (samples.len() / channels) as u64));
                 start
             };
-            apply_volume(&self.playback_volume_db, &mut samples);
+            apply_volume(
+                self.playback_volume_db.load(Ordering::Relaxed),
+                samples.iter_mut(),
+            );
             self.streams.playback(start, &samples);
         });
     }
@@ -684,7 +721,12 @@ impl<S: Uac2Streams> UsbDevice for Uac2Device<S> {
             samples.clear();
             samples.resize(frames().sum::<usize>() * channels, 0);
             self.streams.capture(start, &mut samples);
-            apply_volume(&self.capture_volume_db, &mut samples);
+            for (channel, volume) in self.capture_volume_db.iter().enumerate() {
+                apply_volume(
+                    volume.load(Ordering::Relaxed),
+                    samples.iter_mut().skip(channel).step_by(channels),
+                );
+            }
             let mut packets = samples.as_slice();
             capacity
                 .iter()
@@ -738,6 +780,7 @@ mod tests {
             capture_channels: capture,
             playback_name: Some("Out".into()),
             capture_name: None,
+            line_terminals: false,
             capture_connector: false,
             endpoint_volume: false,
         }
@@ -884,6 +927,7 @@ mod tests {
         let device = Uac2Device::new(
             Uac2Config {
                 endpoint_volume: true,
+                line_terminals: true,
                 ..config(2, 2)
             },
             Recorder::default(),
@@ -907,14 +951,29 @@ mod tests {
                 .iter()
                 .find(|d| d[1] == 0x24 && d[2] == 6 && d[3] == unit)
                 .unwrap();
-            assert_eq!(&descriptor[..9], &[18, 0x24, 6, unit, input, 0x0c, 0, 0, 0]);
-            assert_eq!(&descriptor[9..], &[0; 9], "master volume only");
+            assert_eq!(&descriptor[..5], &[18, 0x24, 6, unit, input]);
+            let expected = if unit == CAPTURE_FEATURE_UNIT {
+                [0, 0, 0, 0, 0x0c, 0, 0, 0, 0x0c, 0, 0, 0, 0]
+            } else {
+                [0x0c, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            };
+            assert_eq!(&descriptor[5..], &expected);
             let terminal = all
                 .iter()
                 .find(|d| d[1] == 0x24 && d[2] == 3 && d[3] == output)
                 .unwrap();
             assert_eq!(terminal[7], unit);
         }
+        let capture_terminal = all
+            .iter()
+            .find(|d| d[1] == 0x24 && d[2] == 2 && d[3] == CAPTURE_INPUT_TERMINAL)
+            .unwrap();
+        assert_eq!(&capture_terminal[4..6], &[0x03, 0x06]);
+        let playback_terminal = all
+            .iter()
+            .find(|d| d[1] == 0x24 && d[2] == 3 && d[3] == PLAYBACK_OUTPUT_TERMINAL)
+            .unwrap();
+        assert_eq!(&playback_terminal[4..6], &[0x03, 0x06]);
         assert!(Uac2Config {
             endpoint_volume: true,
             ..config(0, 64)
@@ -951,14 +1010,16 @@ mod tests {
                 .map(|bytes| i32::from_le_bytes(bytes.try_into().unwrap()))
                 .collect::<Vec<_>>()
         };
-        let get = setup(0xa1, 1, 0, 2);
-        let set = setup(0x21, 1, 0, 2);
+        let get = setup(0xa1, 1, 1, 2);
+        let set = setup(0x21, 1, 1, 2);
+        for channel in [1, 2] {
+            assert_eq!(
+                device.control(setup(0xa1, 2, channel, 8), &[]).unwrap(),
+                [1, 0, 0, 0xa0, 0, 0, 0, 1], // one range: -96 dB to 0 dB in 1 dB steps
+            );
+        }
         assert_eq!(
-            device.control(setup(0xa1, 2, 0, 8), &[]).unwrap(),
-            [1, 0, 0, 0xa0, 0, 0, 0, 1], // one range: -96 dB to 0 dB in 1 dB steps
-        );
-        assert_eq!(
-            device.control(setup(0xa1, 2, 0, 2), &[]).unwrap(),
+            device.control(setup(0xa1, 2, 1, 2), &[]).unwrap(),
             [1, 0],
             "the host can read the subrange count first"
         );
@@ -974,10 +1035,18 @@ mod tests {
         let minus_six_db = (-6i16 * 256).to_le_bytes();
         device.control(set, &minus_six_db).unwrap();
         assert_eq!(device.control(get, &[]).unwrap(), minus_six_db);
+        assert_eq!(&samples()[..2], &[24 << 8, 49 << 8]);
+        let get_right = setup(0xa1, 1, 2, 2);
+        assert_eq!(device.control(get_right, &[]).unwrap(), [0, 0]);
+        device.control(setup(0x21, 1, 2, 2), &minus_six_db).unwrap();
         assert_eq!(&samples()[..2], &[24 << 8, 25 << 8]);
         assert_eq!(device.control(set, &[0]), Err(EPIPE));
-        assert_eq!(device.control(setup(0xa1, 1, 1, 2), &[]), Err(EPIPE));
+        for channel in [0, 3] {
+            assert_eq!(device.control(setup(0xa1, 1, channel, 2), &[]), Err(EPIPE));
+        }
         assert_eq!(device.control(get, &[]).unwrap(), minus_six_db);
+        let mut data = vec![];
+        assert!(device.iso_in(CAPTURE_EP, timing, &[], &mut data).is_empty());
     }
 
     #[test]
@@ -990,11 +1059,11 @@ mod tests {
             Recorder::default(),
         )
         .unwrap();
-        let set = |unit, db: i16| {
+        let set = |unit, channel, db: i16| {
             let setup = Setup {
                 request_type: 0x21,
                 request: 1,
-                value: u16::from(VOLUME_CONTROL) << 8,
+                value: u16::from_be_bytes([VOLUME_CONTROL, channel]),
                 index: u16::from(unit) << 8,
                 length: 2,
             };
@@ -1023,11 +1092,11 @@ mod tests {
             i32::from_le_bytes(data[..4].try_into().unwrap())
         };
         assert_eq!(play(), [-48 << 8, 49 << 8]);
-        set(PLAYBACK_FEATURE_UNIT, -6);
+        set(PLAYBACK_FEATURE_UNIT, 0, -6);
         assert_eq!(play(), [-24 << 8, 25 << 8]);
         assert_eq!(capture(), 48 << 8);
 
-        set(CAPTURE_FEATURE_UNIT, -12);
+        set(CAPTURE_FEATURE_UNIT, 1, -12);
         assert_eq!(capture(), 12 << 8);
         assert_eq!(play(), [-24 << 8, 25 << 8]);
     }

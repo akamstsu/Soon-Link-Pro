@@ -350,19 +350,21 @@ pub fn refine_style(style: &mut Style) {
 }
 
 pub fn dialog<'a>(title: impl Into<WidgetText>) -> Window<'a> {
-    Window::new(title).frame(
-        Frame::new()
-            .fill(Color32::from_rgb(20, 24, 33))
-            .stroke(Stroke::new(1.0, Color32::from_rgb(48, 55, 70)))
-            .corner_radius(14.0)
-            .inner_margin(20.0)
-            .shadow(epaint::Shadow {
-                offset: [0, 12],
-                blur: 32,
-                spread: 0,
-                color: Color32::from_black_alpha(90),
-            }),
-    )
+    Window::new(title)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .frame(
+            Frame::new()
+                .fill(Color32::from_rgb(20, 24, 33))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(48, 55, 70)))
+                .corner_radius(14.0)
+                .inner_margin(20.0)
+                .shadow(epaint::Shadow {
+                    offset: [0, 12],
+                    blur: 32,
+                    spread: 0,
+                    color: Color32::from_black_alpha(90),
+                }),
+        )
 }
 
 pub fn section() -> Frame {

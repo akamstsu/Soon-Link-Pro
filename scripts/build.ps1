@@ -2,7 +2,8 @@
 param(
     [switch]$MakeInstaller,
     [string]$InnoCompiler,
-    [string]$DriverInstaller
+    [string]$DriverInstaller,
+    [string]$InstallerOutput
 )
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
@@ -31,7 +32,11 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Cargo failed: $LASTEXITCODE" }
     if (-not $MakeInstaller) { return }
     $payload = Join-Path $repoRoot 'build\payload'
-    $output = Join-Path $repoRoot 'dist'
+    $output = if ($InstallerOutput) {
+        $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallerOutput)
+    } else {
+        Join-Path $repoRoot 'dist'
+    }
     foreach ($name in @('', 'drivers', 'licenses', 'assets')) {
         New-Item -ItemType Directory -Path (Join-Path $payload $name) -Force | Out-Null
     }

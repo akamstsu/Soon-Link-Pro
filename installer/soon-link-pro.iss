@@ -164,6 +164,14 @@ begin
     if not DriverNeedsRestart and not DriverInstalled then
       RaiseException('原厂安装器已退出，但未检测到 USB/IP 客户端和驱动。请查看安装日志或在软件设置中重试。');
   end;
+  if (CurStep = ssPostInstall) and not DriverNeedsRestart then begin
+    WizardForm.StatusLabel.Caption := '正在更新虚拟设备的默认名称与图标…';
+    if not Exec(ExpandConstant('{app}\SoonLinkPro.exe'), '--migrate-endpoint-appearance', '',
+      SW_HIDE, ewWaitUntilTerminated, Code) then
+      Log('Could not start the optional virtual endpoint appearance migration.')
+    else if Code <> 0 then
+      Log(Format('Some virtual endpoint appearance changes could not be verified (%d).', [Code]));
+  end;
 end;
 
 function NeedRestart: Boolean;

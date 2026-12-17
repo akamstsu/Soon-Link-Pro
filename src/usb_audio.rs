@@ -50,17 +50,18 @@ pub fn log(message: &str) {
 pub fn name(bus: usize) -> String {
     format!("Soon Link Pro Virtual {}", bus + 1)
 }
-pub fn endpoint_name(base: &str, bus: usize, playback: bool) -> String {
-    let role = if playback { "播放" } else { "录音" };
-    let identity = name(bus);
-    if base == identity {
-        format!("{base} · {role}")
-    } else {
-        format!("{base} · {role} ({identity})")
-    }
+pub const PRODUCT_NAME: &str = "Soon Link Pro";
+pub fn endpoint_label(bus: usize) -> String {
+    format!("Virtual {}", bus + 1)
+}
+pub fn endpoint_name(bus: usize) -> String {
+    format!("{} ({PRODUCT_NAME})", endpoint_label(bus))
 }
 pub fn is_virtual(name: &str) -> bool {
-    name.contains("Soon Link Pro Virtual ")
+    // Windows can use a generic line label before it picks up the USB string.
+    // Keep it out of the physical device picker even without a bus number.
+    name.ends_with(" (Soon Link Pro)")
+        || name.contains("Soon Link Pro Virtual ")
         || name.contains("Soon Link Pro Playback ")
         || name.contains("Soon Link Pro Recording ")
         || name.contains("Patchbay Virtual ")
@@ -81,6 +82,7 @@ pub fn find_endpoint(devices: &[String], bus: usize) -> Option<&str> {
         })
     };
     let identities = [
+        endpoint_name(bus),
         product.clone(),
         format!("Soon Link Pro Playback {}", bus + 1),
         format!("Soon Link Pro Recording {}", bus + 1),
@@ -93,6 +95,29 @@ pub fn find_endpoint(devices: &[String], bus: usize) -> Option<&str> {
         .find(|s| identities.iter().any(|expected| matches(s, expected)))
         .map(String::as_str)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_the_new_display_name_and_saved_legacy_names_by_bus() {
+        let devices = vec![
+            "Virtual 10 (Soon Link Pro)".to_owned(),
+            "Virtual 1 (Soon Link Pro)".to_owned(),
+            "麦克风 (Soon Link Pro Virtual 2)".to_owned(),
+            "Virtual 3 (Another device)".to_owned(),
+        ];
+        assert_eq!(endpoint_name(0), "Virtual 1 (Soon Link Pro)");
+        assert_eq!(find_endpoint(&devices, 0), Some(devices[1].as_str()));
+        assert_eq!(find_endpoint(&devices, 1), Some(devices[2].as_str()));
+        assert_eq!(find_endpoint(&devices, 2), None);
+        assert!(devices[..3].iter().all(|name| is_virtual(name)));
+        assert!(!is_virtual(&devices[3]));
+        assert!(is_virtual("线路输入 (Soon Link Pro)"));
+    }
+}
+
 pub fn driver_status() -> String {
     if usbip_exe::find().is_some_and(|p| p.is_file()) {
         "已找到 USB/IP 客户端；启动引擎后连接已添加的设备".into()
@@ -242,15 +267,17 @@ fn serve(
         let cfg = Uac2Config {
             vendor_id: 0x1209,
             product_id: 0x0001,
-            bcd_device: 0x0100,
-            manufacturer: "Soon Link Pro".into(),
-            product: name(bus),
+            // Updated terminal descriptors; keep the VID, PID and serial of each bus.
+            bcd_device: 0x0103,
+            manufacturer: PRODUCT_NAME.into(),
+            product: PRODUCT_NAME.into(),
             serial: format!("soon-link-pro-v1-{}-{}", bus + 1, identity_rate),
             sample_rate: p.rate,
             playback_channels: 2,
             capture_channels: 2,
-            playback_name: Some(endpoint_name(&name(bus), bus, true)),
-            capture_name: Some(endpoint_name(&name(bus), bus, false)),
+            playback_name: Some(endpoint_label(bus)),
+            capture_name: Some(endpoint_label(bus)),
+            line_terminals: true,
             capture_connector: false,
             endpoint_volume: true,
         };
